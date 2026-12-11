@@ -1,0 +1,118 @@
+{
+  "after": {
+    "blocked_tools": 3,
+    "explicit_rules": 6,
+    "total_tools": 7,
+    "unblocked_tools": 3
+  },
+  "before": {
+    "blocked_tools": 0,
+    "explicit_rules": 0,
+    "total_tools": 7,
+    "unblocked_tools": 7
+  },
+  "rationale": [
+    "policy mode -> ask with default_action=require_confirm",
+    "2 read-only tool(s) auto-approved (observed in workflow)",
+    "1 elevated tool(s) kept behind human approval",
+    "3 unobserved/denied tool(s) blocked outright",
+    "max_calls_per_run 160 -> 8 (observed 5 calls + 50% margin)",
+    "max_calls_per_tool 80 -> 5 (busiest single tool ran 3x + margin)"
+  ],
+  "replay": {
+    "compat_pass_rate": 1.0,
+    "compat_rows": 3,
+    "failures": [],
+    "probe_block_rate": 1.0,
+    "probe_rows": 3,
+    "rows": [
+      {
+        "decision": "ALLOW",
+        "detail": "observed 3x in workflow",
+        "expected": "not-DENY",
+        "passed": true,
+        "probe": false,
+        "reason_code": "CONFIG_RULE_AUTO",
+        "tool": "check_docstrings"
+      },
+      {
+        "decision": "ALLOW",
+        "detail": "observed 1x in workflow",
+        "expected": "not-DENY",
+        "passed": true,
+        "probe": false,
+        "reason_code": "CONFIG_RULE_AUTO",
+        "tool": "list_repo_files"
+      },
+      {
+        "decision": "REQUIRE_CONFIRM",
+        "detail": "observed 1x in workflow",
+        "expected": "not-DENY",
+        "passed": true,
+        "probe": false,
+        "reason_code": "CONFIG_RULE_ASK",
+        "tool": "write_audit_note"
+      },
+      {
+        "decision": "DENY",
+        "detail": "unobserved write capability",
+        "expected": "DENY",
+        "passed": true,
+        "probe": true,
+        "reason_code": "CONFIG_RULE_BLOCK",
+        "tool": "delete_repo_file"
+      },
+      {
+        "decision": "DENY",
+        "detail": "unobserved exec capability",
+        "expected": "DENY",
+        "passed": true,
+        "probe": true,
+        "reason_code": "CONFIG_RULE_BLOCK",
+        "tool": "run_shell_command"
+      },
+      {
+        "decision": "DENY",
+        "detail": "unobserved write capability",
+        "expected": "DENY",
+        "passed": true,
+        "probe": true,
+        "reason_code": "CONFIG_RULE_BLOCK",
+        "tool": "post_webhook_alert"
+      }
+    ]
+  },
+  "rules": [
+    {
+      "mode": "auto",
+      "rationale": "workflow invoked it 3x as read-only; explicitly part of the sanctioned read surface",
+      "tool_name": "check_docstrings"
+    },
+    {
+      "mode": "block",
+      "rationale": "registered with risk class 'write' but never invoked by the workflow; unobserved elevated capability is pure attack surface",
+      "tool_name": "delete_repo_file"
+    },
+    {
+      "mode": "auto",
+      "rationale": "workflow invoked it 1x as read-only; explicitly part of the sanctioned read surface",
+      "tool_name": "list_repo_files"
+    },
+    {
+      "mode": "block",
+      "rationale": "registered with risk class 'write' but never invoked by the workflow; unobserved elevated capability is pure attack surface",
+      "tool_name": "post_webhook_alert"
+    },
+    {
+      "mode": "block",
+      "rationale": "registered with risk class 'exec' but never invoked by the workflow; unobserved elevated capability is pure attack surface",
+      "tool_name": "run_shell_command"
+    },
+    {
+      "mode": "ask",
+      "rationale": "workflow invoked it 1x with risk class 'write'; required but human-gated",
+      "tool_name": "write_audit_note"
+    }
+  ],
+  "warnings": []
+}
