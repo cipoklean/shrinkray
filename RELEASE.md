@@ -1,5 +1,14 @@
 # RELEASE
 
+## v0.3.0 — 2026-12-11
+
+Local web workbench release for Cortensor Hackathon #5.
+
+- Added `shrinkray ui` at `http://127.0.0.1:8765`: local browser workbench for the verified scorecard, tool inventory, bound unified diff, invocation evidence, analyzer output, and live runner controls
+- UI approve/deny actions call the same trusted `PublishGate` binding as the CLI apply path; compile, verify, reset, and session selection stay deterministic Python
+- Added offline fixture fallback so `shrinkray ui` can inspect `tests/fixtures/live_run/` without `demo/` or an API key
+- Browser workbench verified with `GATE: PASS`; 63 offline tests; live measured scorecard remains 7/7 unblocked before -> 4/7 after
+
 ## v0.2.0 — 2026-12-11
 
 Correctness and evidence release for Cortensor Hackathon #5.

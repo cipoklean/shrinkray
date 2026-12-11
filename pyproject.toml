@@ -1,6 +1,6 @@
 [project]
 name = "shrinkray"
-version = "0.2.0"
+version = "0.3.0"
 description = "Least-privilege action-policy compiler for OpenMinion agents (Cortensor Hackathon #5)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,6 +22,12 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+shrinkray = ["static/*", "static/**/*"]
+
+[tool.setuptools.exclude-package-data]
+shrinkray = ["static/.taste-skill/*", "static/.taste-skill/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

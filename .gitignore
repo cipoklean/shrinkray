@@ -21,3 +21,4 @@ fixtures/sample_repo/AUDIT.md
 
 # accidental runtime state when OpenMinion is launched outside demo data root
 .openminion/
+.taste-skill/

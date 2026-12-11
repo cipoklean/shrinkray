@@ -6,6 +6,7 @@
     shrinkray analyze  -- produce the grounded model narrative (evidence only)
     shrinkray apply    -- write the hardened config behind the approval gate
     shrinkray demo     -- the full loop end-to-end
+    shrinkray ui       -- launch the local policy workbench in a browser
 """
 
 from __future__ import annotations
@@ -287,6 +288,35 @@ def cmd_demo(args) -> int:
     return rc
 
 
+def cmd_ui(args) -> int:
+    """Launch the local policy workbench in a browser."""
+    from shrinkray.web import WorkbenchContext, create_server
+
+    context = WorkbenchContext(
+        config_path=Path(args.config),
+        policy_db=Path(args.policy_db),
+        trace_path=Path(args.trace),
+        candidate_path=Path(args.candidate),
+        report_md=Path(args.report_md),
+        report_json=Path(args.report_json),
+        analysis_out=Path(args.analysis_out),
+        workspace=Path(args.workspace or "fixtures/sample_repo"),
+        session_id=args.session,
+        agent_id=args.agent_id,
+        inventory_path=Path(args.inventory) if args.inventory else None,
+        strict_reads=args.strict_reads,
+    )
+    server = create_server(context, host=args.host, port=args.port)
+    print(f"shrinkray workbench listening at http://{args.host}:{args.port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nshutting down workbench")
+    finally:
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", default="demo/agents.json", help="agents.json path")
@@ -304,6 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--analysis-out", default="demo/analysis.json")
     common.add_argument("--yes", action="store_true", help="auto-approve the apply step")
     common.add_argument("--deny-demo", action="store_true", help="auto-deny the apply step")
+    common.add_argument("--host", default="127.0.0.1", help="bind host for shrinkray ui")
+    common.add_argument("--port", type=int, default=8765, help="bind port for shrinkray ui")
 
     parser = argparse.ArgumentParser(prog="shrinkray", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -314,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("analyze", cmd_analyze),
         ("apply", cmd_apply),
         ("demo", cmd_demo),
+        ("ui", cmd_ui),
     ):
         sub.add_parser(name, parents=[common], help=((fn.__doc__ or name).strip().splitlines() or [name])[0])
     return parser
@@ -329,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
         "analyze": cmd_analyze,
         "apply": cmd_apply,
         "demo": cmd_demo,
+        "ui": cmd_ui,
     }
     return handlers[args.command](args)
 
