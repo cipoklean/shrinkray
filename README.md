@@ -6,7 +6,7 @@ Least-privilege action-policy compiler for OpenMinion agents.
 
 - **Track / goal:** Cortensor Hackathon #5, least-privilege agent policy compilation
 - **Capabilities:** trace correlation, monotonic policy synthesis, `PolicyCtl` replay, grounded analysis, approval-gated apply, local workbench UI
-- **Live UI preview:** [cipoklean.github.io/shrinkray](https://cipoklean.github.io/shrinkray/) (read-only verified snapshot; run `shrinkray ui` locally for live Approve/Deny and model runs)
+- **Live UI preview:** [cipoklean.eu.cc/shrinkray](https://cipoklean.eu.cc/shrinkray/) (permanent read-only preview; run `shrinkray ui` locally for live Approve/Deny and model runs)
 - **Evidence:** [Building blocks tested](BUILDING_BLOCKS_TESTED.md) · [What we learned](WHAT_WE_LEARNED.md) · [Status](STATUS.md) · [Release](RELEASE.md) · [Demo report](docs/demo-evidence/report.md)
 
 ![shrinkray live policy console showing 7 registered tools narrowed to 4 unblocked and the SHA-256 bound unified diff](docs/screenshots/console.png)
