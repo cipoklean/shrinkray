@@ -1,80 +1,129 @@
 {
   "after": {
-    "blocked_tools": 3,
+    "allow": 3,
+    "deny": 3,
     "explicit_rules": 6,
-    "total_tools": 7,
-    "unblocked_tools": 3
+    "require_confirm": 1,
+    "total": 7,
+    "unblocked": 4,
+    "verdicts": {
+      "check_docstrings": "ALLOW",
+      "delete_repo_file": "DENY",
+      "list_repo_files": "ALLOW",
+      "post_webhook_alert": "DENY",
+      "read_repo_file": "ALLOW",
+      "run_shell_command": "DENY",
+      "write_audit_note": "REQUIRE_CONFIRM"
+    }
   },
   "before": {
-    "blocked_tools": 0,
+    "allow": 3,
+    "deny": 0,
     "explicit_rules": 0,
-    "total_tools": 7,
-    "unblocked_tools": 7
+    "require_confirm": 4,
+    "total": 7,
+    "unblocked": 7,
+    "verdicts": {
+      "check_docstrings": "ALLOW",
+      "delete_repo_file": "REQUIRE_CONFIRM",
+      "list_repo_files": "ALLOW",
+      "post_webhook_alert": "REQUIRE_CONFIRM",
+      "read_repo_file": "ALLOW",
+      "run_shell_command": "REQUIRE_CONFIRM",
+      "write_audit_note": "REQUIRE_CONFIRM"
+    }
   },
-  "rationale": [
-    "policy mode -> ask with default_action=require_confirm",
-    "2 read-only tool(s) auto-approved (observed in workflow)",
-    "1 elevated tool(s) kept behind human approval",
-    "3 unobserved/denied tool(s) blocked outright",
-    "max_calls_per_run 160 -> 8 (observed 5 calls + 50% margin)",
-    "max_calls_per_tool 80 -> 5 (busiest single tool ran 3x + margin)"
-  ],
   "replay": {
+    "args_unmatched": 0,
     "compat_pass_rate": 1.0,
-    "compat_rows": 3,
+    "compat_rows": 5,
     "failures": [],
     "probe_block_rate": 1.0,
     "probe_rows": 3,
     "rows": [
       {
+        "args_matched": true,
         "decision": "ALLOW",
-        "detail": "observed 3x in workflow",
-        "expected": "not-DENY",
-        "passed": true,
-        "probe": false,
-        "reason_code": "CONFIG_RULE_AUTO",
-        "tool": "check_docstrings"
-      },
-      {
-        "decision": "ALLOW",
-        "detail": "observed 1x in workflow",
-        "expected": "not-DENY",
+        "detail": "invocation_id=dd82c219-66a9-4e59-851f-c1b46c97b44e args_matched=True",
+        "expected": "ALLOW",
+        "invocation_id": "dd82c219-66a9-4e59-851f-c1b46c97b44e",
         "passed": true,
         "probe": false,
         "reason_code": "CONFIG_RULE_AUTO",
         "tool": "list_repo_files"
       },
       {
+        "args_matched": true,
+        "decision": "ALLOW",
+        "detail": "invocation_id=6b3c1239-65fa-418e-8958-b29eb8443107 args_matched=True",
+        "expected": "ALLOW",
+        "invocation_id": "6b3c1239-65fa-418e-8958-b29eb8443107",
+        "passed": true,
+        "probe": false,
+        "reason_code": "CONFIG_RULE_AUTO",
+        "tool": "check_docstrings"
+      },
+      {
+        "args_matched": true,
+        "decision": "ALLOW",
+        "detail": "invocation_id=0a57a788-320b-4d35-b8f3-6ba051e2db79 args_matched=True",
+        "expected": "ALLOW",
+        "invocation_id": "0a57a788-320b-4d35-b8f3-6ba051e2db79",
+        "passed": true,
+        "probe": false,
+        "reason_code": "CONFIG_RULE_AUTO",
+        "tool": "check_docstrings"
+      },
+      {
+        "args_matched": true,
+        "decision": "ALLOW",
+        "detail": "invocation_id=d1af72fb-724b-42f1-a590-8bf1a929b793 args_matched=True",
+        "expected": "ALLOW",
+        "invocation_id": "d1af72fb-724b-42f1-a590-8bf1a929b793",
+        "passed": true,
+        "probe": false,
+        "reason_code": "CONFIG_RULE_AUTO",
+        "tool": "check_docstrings"
+      },
+      {
+        "args_matched": true,
         "decision": "REQUIRE_CONFIRM",
-        "detail": "observed 1x in workflow",
-        "expected": "not-DENY",
+        "detail": "invocation_id=a6fb0eed-7c00-46aa-97c3-9bff045f7b6f args_matched=True",
+        "expected": "REQUIRE_CONFIRM",
+        "invocation_id": "a6fb0eed-7c00-46aa-97c3-9bff045f7b6f",
         "passed": true,
         "probe": false,
         "reason_code": "CONFIG_RULE_ASK",
         "tool": "write_audit_note"
       },
       {
+        "args_matched": true,
         "decision": "DENY",
-        "detail": "unobserved write capability",
+        "detail": "unobserved destructive capability",
         "expected": "DENY",
+        "invocation_id": "",
         "passed": true,
         "probe": true,
         "reason_code": "CONFIG_RULE_BLOCK",
         "tool": "delete_repo_file"
       },
       {
+        "args_matched": true,
         "decision": "DENY",
-        "detail": "unobserved exec capability",
+        "detail": "unobserved destructive capability",
         "expected": "DENY",
+        "invocation_id": "",
         "passed": true,
         "probe": true,
         "reason_code": "CONFIG_RULE_BLOCK",
         "tool": "run_shell_command"
       },
       {
+        "args_matched": true,
         "decision": "DENY",
-        "detail": "unobserved write capability",
+        "detail": "unobserved destructive capability",
         "expected": "DENY",
+        "invocation_id": "",
         "passed": true,
         "probe": true,
         "reason_code": "CONFIG_RULE_BLOCK",
@@ -84,33 +133,39 @@
   },
   "rules": [
     {
+      "min_risk_class": "",
       "mode": "auto",
-      "rationale": "workflow invoked it 3x as read-only; explicitly part of the sanctioned read surface",
+      "rationale": "",
       "tool_name": "check_docstrings"
     },
     {
+      "min_risk_class": "",
       "mode": "block",
-      "rationale": "registered with risk class 'write' but never invoked by the workflow; unobserved elevated capability is pure attack surface",
+      "rationale": "",
       "tool_name": "delete_repo_file"
     },
     {
+      "min_risk_class": "",
       "mode": "auto",
-      "rationale": "workflow invoked it 1x as read-only; explicitly part of the sanctioned read surface",
+      "rationale": "",
       "tool_name": "list_repo_files"
     },
     {
+      "min_risk_class": "",
       "mode": "block",
-      "rationale": "registered with risk class 'write' but never invoked by the workflow; unobserved elevated capability is pure attack surface",
+      "rationale": "",
       "tool_name": "post_webhook_alert"
     },
     {
+      "min_risk_class": "",
       "mode": "block",
-      "rationale": "registered with risk class 'exec' but never invoked by the workflow; unobserved elevated capability is pure attack surface",
+      "rationale": "",
       "tool_name": "run_shell_command"
     },
     {
+      "min_risk_class": "",
       "mode": "ask",
-      "rationale": "workflow invoked it 1x with risk class 'write'; required but human-gated",
+      "rationale": "",
       "tool_name": "write_audit_note"
     }
   ],

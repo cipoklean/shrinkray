@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Write demo/agents.json preconfigured for the NEAR AI Cloud deepseek endpoint.
 
-Key resolution order: $NEAR_API_KEY, then ~/.near_api_key (chmod 600).
-The key is written into the demo config (itself chmod 600, gitignored).
+The config never contains the API key. OpenMinion resolves
+``api_key_env: NEAR_API_KEY`` at runtime, so export NEAR_API_KEY before running.
 """
 
 from __future__ import annotations
@@ -17,17 +17,7 @@ NEAR_BASE_URL = "https://cloud-api.near.ai/v1"
 NEAR_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 
 
-def resolve_key() -> str:
-    key = os.environ.get("NEAR_API_KEY", "").strip()
-    if key:
-        return key
-    key_file = Path.home() / ".near_api_key"
-    if key_file.exists():
-        return key_file.read_text().strip()
-    return ""
-
-
-def build_config(key: str, data_root: Path) -> dict:
+def build_config(data_root: Path) -> dict:
     return {
         "action_policy": {
             "mode": "auto",
@@ -49,7 +39,7 @@ def build_config(key: str, data_root: Path) -> dict:
         "enabled_plugins": ["validate"],
         "providers": {
             "openai": {
-                "api_key": key,
+                "api_key": "",
                 "api_key_env": "NEAR_API_KEY",
                 "base_url": NEAR_BASE_URL,
                 "enable_vision_input": False,
@@ -85,15 +75,12 @@ def main() -> int:
     demo_dir = Path(sys.argv[1] if len(sys.argv) > 1 else "demo").resolve()
     demo_dir.mkdir(parents=True, exist_ok=True)
     data_root = demo_dir / "data"
-    key = resolve_key()
-    if not key:
-        print("no key found: set NEAR_API_KEY or write ~/.near_api_key", file=sys.stderr)
-        return 1
-    config = build_config(key, data_root)
+    config = build_config(data_root)
     target = demo_dir / "agents.json"
     target.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
     print(f"wrote {target} (0600) with provider openai -> {NEAR_BASE_URL} model {NEAR_MODEL}")
+    print("export NEAR_API_KEY before running shrinkray; no key was written to the config")
     return 0
 
 

@@ -1,12 +1,4 @@
-"""Read OpenMinion's durable policy telemetry (policy.db) and argument traces.
-
-OpenMinion 0.1.26 persists every policy decision in SQLite at
-``<data_root>/policy/policy.db`` (table ``policy_decisions``). The rows carry
-the tool name, method, decision, reason code and the exact ``risk_spec_json``
-the runtime computed -- but not the tool arguments (only an
-``invocation_hash``). shrinkray therefore pairs the authoritative decision
-ledger with an optional argument-level JSONL trace captured by its recorder.
-"""
+"""Read OpenMinion's durable policy telemetry and correlate argument traces."""
 
 from __future__ import annotations
 
@@ -15,6 +7,8 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from openminion.modules.policy.constants import POLICY_RISK_ORDER
 
 
 @dataclass
@@ -35,17 +29,38 @@ class DecisionRecord:
 
 
 @dataclass
+class LoggedInvocation:
+    """One logical tool invocation, deduplicating approval ledger rows."""
+
+    tool: str
+    method: str
+    invocation_id: str
+    invocation_hash: str
+    decisions: list[str] = field(default_factory=list)
+    final_decision: str = ""
+    reason_codes: list[str] = field(default_factory=list)
+    risk_spec: dict[str, Any] = field(default_factory=dict)
+    args: dict[str, Any] | None = None
+    args_matched: bool = False
+
+    @property
+    def key(self) -> str:
+        return self.tool if self.method in ("", "default") else f"{self.tool}.{self.method}"
+
+
+@dataclass
 class ObservedInvocation:
     """Aggregated view of one tool as actually exercised in a workflow run."""
 
     tool: str
     method: str = "default"
     count: int = 0
-    risk_class: str = "read"
+    risk_class: str = ""
     risk_spec: dict[str, Any] = field(default_factory=dict)
     decisions: list[str] = field(default_factory=list)
     reason_codes: list[str] = field(default_factory=list)
     args_samples: list[dict[str, Any]] = field(default_factory=list)
+    invocations: list[LoggedInvocation] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -56,13 +71,21 @@ def _row_factory(cursor: sqlite3.Cursor, row: tuple) -> dict[str, Any]:
     return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def read_policy_db(
     db_path: str | Path,
     *,
     session_id: str | None = None,
     agent_id: str | None = None,
 ) -> list[DecisionRecord]:
-    """Read ``policy_decisions`` rows, newest-first, tolerating empty stores."""
+    """Read ``policy_decisions`` rows in chronological order.
+
+    OpenMinion rewrites the stored session id to ``<session>::conv:<session>:…``,
+    so exact filtering misses every row. Match either the raw id or that prefix.
+    """
     path = Path(db_path)
     if not path.exists():
         return []
@@ -77,8 +100,8 @@ def read_policy_db(
         clauses: list[str] = []
         params: list[Any] = []
         if session_id:
-            clauses.append("session_id = ?")
-            params.append(session_id)
+            clauses.append("(session_id = ? OR session_id LIKE ? ESCAPE '\\')")
+            params.extend([session_id, f"{_escape_like(session_id)}::%"])
         if agent_id:
             clauses.append("agent_id = ?")
             params.append(agent_id)
@@ -89,7 +112,7 @@ def read_policy_db(
                    session_id, agent_id, invocation_id, invocation_hash, created_at
             FROM policy_decisions
             {where}
-            ORDER BY created_at ASC
+            ORDER BY created_at ASC, rowid ASC
             """,
             params,
         ).fetchall()
@@ -121,12 +144,12 @@ def read_policy_db(
     return records
 
 
-def read_trace_jsonl(path: str | Path) -> dict[str, dict[str, Any]]:
-    """Read shrinkray's argument-level trace, keyed by invocation id."""
+def read_trace_jsonl(path: str | Path) -> list[dict[str, Any]]:
+    """Read shrinkray's argument-level trace rows in file order."""
     trace_path = Path(path)
     if not trace_path.exists():
-        return {}
-    entries: dict[str, dict[str, Any]] = {}
+        return []
+    rows: list[dict[str, Any]] = []
     for line in trace_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
@@ -135,60 +158,116 @@ def read_trace_jsonl(path: str | Path) -> dict[str, dict[str, Any]]:
             payload = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(payload, dict) and payload.get("invocation_id"):
-            entries[str(payload["invocation_id"])] = payload
-    return entries
+        if isinstance(payload, dict):
+            rows.append(payload)
+    return rows
 
 
-def aggregate_observations(
+def _risk_rank(spec: dict[str, Any]) -> int:
+    return POLICY_RISK_ORDER.get(str(spec.get("risk_class") or "").lower(), -1)
+
+
+def _max_risk_spec(specs: list[dict[str, Any]]) -> dict[str, Any]:
+    if not specs:
+        return {}
+    return dict(max(specs, key=_risk_rank))
+
+
+def build_invocations(
     records: list[DecisionRecord],
+    trace_rows: list[dict[str, Any]],
     *,
-    args_trace: dict[str, dict[str, Any]] | None = None,
-) -> list[ObservedInvocation]:
-    """Collapse decision rows into one observation per distinct tool.
+    session_id: str | None = None,
+) -> list[LoggedInvocation]:
+    """Build one logical invocation per distinct ledger invocation id.
 
-    OpenMinion logs a human-approved invocation as TWO rows sharing one
-    ``invocation_id`` (``require_confirm`` then ``allow``); counts dedupe on
-    ``invocation_id`` so budgets reflect logical invocations, not ledger rows.
+    OpenMinion writes two rows for a human-approved invocation (the confirmation
+    request and the eventual allow); both belong to one invocation. Arguments
+    are then correlated FIFO by invocation hash within each ``(tool, method)``.
     """
-    args_trace = args_trace or {}
+    grouped: dict[str, list[DecisionRecord]] = {}
+    order: list[str] = []
+    anonymous = 0
+    for record in records:
+        if not record.tool:
+            continue
+        invocation_key = record.invocation_id
+        if not invocation_key:
+            anonymous += 1
+            invocation_key = f"__anonymous_{anonymous}"
+        if invocation_key not in grouped:
+            grouped[invocation_key] = []
+            order.append(invocation_key)
+        grouped[invocation_key].append(record)
+
+    invocations: list[LoggedInvocation] = []
+    for invocation_key in order:
+        rows = grouped[invocation_key]
+        first = rows[0]
+        decisions = [row.decision for row in rows if row.decision]
+        invocations.append(
+            LoggedInvocation(
+                tool=first.tool,
+                method=first.method or "default",
+                invocation_id=first.invocation_id or invocation_key,
+                invocation_hash=first.invocation_hash,
+                decisions=decisions,
+                final_decision=decisions[-1] if decisions else "",
+                reason_codes=[row.reason_code for row in rows if row.reason_code],
+                risk_spec=_max_risk_spec([row.risk_spec for row in rows]),
+            )
+        )
+
+    usable_trace: list[dict[str, Any]] = []
+    for row in trace_rows:
+        if session_id and row.get("session_id") and row.get("session_id") != session_id:
+            continue
+        usable_trace.append(row)
+
+    by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in usable_trace:
+        tool = str(row.get("tool") or "")
+        method = str(row.get("method") or "default")
+        if tool:
+            by_pair.setdefault((tool, method), []).append(row)
+
+    consumed: set[int] = set()
+    for invocation in invocations:
+        candidates = by_pair.get((invocation.tool, invocation.method or "default"), [])
+        for row in sorted(candidates, key=lambda item: float(item.get("ts") or 0.0)):
+            row_id = id(row)
+            if row_id in consumed:
+                continue
+            hashes = row.get("invocation_hashes")
+            if not isinstance(hashes, list) or not hashes:
+                legacy = row.get("invocation_hash")
+                hashes = [legacy] if legacy else []
+            if invocation.invocation_hash and invocation.invocation_hash in hashes:
+                consumed.add(row_id)
+                args = row.get("args")
+                if isinstance(args, dict):
+                    invocation.args = dict(args)
+                invocation.args_matched = True
+                break
+    return invocations
+
+
+def aggregate_observations(invocations: list[LoggedInvocation]) -> list[ObservedInvocation]:
+    """Collapse logical invocations into one observation per distinct tool."""
     by_key: dict[str, ObservedInvocation] = {}
-    seen_invocations: set[tuple[str, str]] = set()
-    for record in records:
-        if not record.tool:
+    for invocation in invocations:
+        if not invocation.tool:
             continue
-        probe = ObservedInvocation(tool=record.tool, method=record.method or "default")
-        key = probe.key
-        obs = by_key.setdefault(key, probe)
-        dedupe_key = (key, record.invocation_id)
-        if record.invocation_id and dedupe_key in seen_invocations:
-            continue_counted = False
-        else:
-            seen_invocations.add(dedupe_key)
-            continue_counted = True
-        if continue_counted:
-            obs.count += 1
-        risk_class = str(record.risk_spec.get("risk_class") or "").strip()
-        if risk_class:
-            obs.risk_class = risk_class
-            obs.risk_spec = dict(record.risk_spec)
-        if record.decision:
-            obs.decisions.append(record.decision)
-        if record.reason_code:
-            obs.reason_codes.append(record.reason_code)
-        sample = args_trace.get(record.invocation_id)
-        if sample and isinstance(sample.get("args"), dict):
-            obs.args_samples.append(sample["args"])
+        probe = ObservedInvocation(tool=invocation.tool, method=invocation.method or "default")
+        obs = by_key.setdefault(probe.key, probe)
+        obs.count += 1
+        obs.invocations.append(invocation)
+        if invocation.final_decision:
+            obs.decisions.append(invocation.final_decision)
+        obs.reason_codes.extend(invocation.reason_codes)
+        if invocation.args_matched and isinstance(invocation.args, dict):
+            obs.args_samples.append(dict(invocation.args))
+        specs = [item.risk_spec for item in obs.invocations if item.risk_spec]
+        obs.risk_spec = _max_risk_spec(specs)
+        obs.risk_class = str(obs.risk_spec.get("risk_class") or "") if obs.risk_spec else ""
     return sorted(by_key.values(), key=lambda item: item.key)
-
-
-def count_calls_per_tool(records: list[DecisionRecord]) -> dict[str, int]:
-    """Count invocations per canonical tool key."""
-    counts: dict[str, int] = {}
-    for record in records:
-        if not record.tool:
-            continue
-        method = record.method or "default"
-        key = record.tool if method == "default" else f"{record.tool}.{method}"
-        counts[key] = counts.get(key, 0) + 1
-    return counts

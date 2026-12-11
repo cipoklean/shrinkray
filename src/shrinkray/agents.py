@@ -8,6 +8,7 @@ behind the human approval gate.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import uuid
@@ -73,6 +74,41 @@ def _make_traced_tools(writer: TraceWriter) -> list[Any]:
     return build_toolset(writer)
 
 
+def make_recorder_approval(workspace: Path | str, audit_name: str, log: list[dict[str, Any]]):
+    """Return the recorder's least-privilege approval callback.
+
+    Only the audit report write inside the sample workspace is approved; every
+    other confirmation request is denied. The callback itself is deterministic
+    trusted Python, not model output.
+    """
+    root = Path(workspace).resolve()
+    expected = (root / audit_name).resolve()
+
+    def resolve_candidate(value: Any) -> Path | None:
+        try:
+            raw = Path(str(value))
+            resolved = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+            resolved.relative_to(root)
+            return resolved
+        except (OSError, ValueError):
+            return None
+
+    def approval_callback(tool_name: str, args: dict[str, Any], approval_id: str) -> bool:
+        candidate = resolve_candidate((args or {}).get("path"))
+        approved = tool_name == "write_audit_note" and candidate == expected
+        log.append(
+            {
+                "tool": tool_name,
+                "args": dict(args or {}),
+                "approval_id": approval_id,
+                "approved": approved,
+            }
+        )
+        return approved
+
+    return approval_callback
+
+
 def run_recorder(
     *,
     config_path: str,
@@ -93,13 +129,17 @@ def run_recorder(
     """
     emit = on_event or (lambda msg: None)
     session = session_id or f"shrinkray-rec-{uuid.uuid4().hex[:8]}"
-    writer = TraceWriter(trace_path)
+    writer = TraceWriter(trace_path, session_id=session)
     tools = _make_traced_tools(writer)
     approvals: list[dict[str, Any]] = []
 
-    def approval_callback(tool_name: str, args: dict[str, Any], approval_id: str) -> bool:
-        approvals.append({"tool": tool_name, "args": args, "approval_id": approval_id})
-        return approval_mode == "auto"
+    workspace = Path(os.environ.get("SHRINKRAY_SAMPLE_ROOT", "fixtures/sample_repo"))
+    approval_callback = make_recorder_approval(workspace, audit_name, approvals)
+    if approval_mode == "deny":
+        def denial_callback(tool_name: str, args: dict[str, Any], approval_id: str) -> bool:
+            approvals.append({"tool": tool_name, "args": args, "approval_id": approval_id, "approved": False})
+            return False
+        approval_callback = denial_callback
 
     result = RecorderResult(
         session_id=session,
@@ -187,8 +227,13 @@ def run_analyzer(
     result = AnalyzerResult(output=None, grounded=False)
     prompt = (
         "Call inspect_policy_trace to read the recorded workflow trace and the "
-        "compiled policy rules. Then write the audit summary. In cited_tools list "
-        "only exact tool names that appear in the trace or rules."
+        "compiled policy rules. Then write the audit summary. Your final response "
+        "must be only one JSON object with exactly these keys: summary (string), "
+        "risk_narrative (string), cited_tools (array of strings), notable_risks "
+        "(array of strings). In cited_tools list only exact tool names that appear "
+        "in the trace or rules. No markdown, role prefix, or prose outside the JSON "
+        "object. Use this shape exactly: "
+        '{"summary":"...","risk_narrative":"...","cited_tools":["..."],"notable_risks":["..."]}'
     )
     try:
         with Agent(
@@ -207,8 +252,22 @@ def run_analyzer(
                 result.raw_text = turn.text or ""
                 output = turn.output
             except AgentOutputValidationError as exc:
-                result.errors.append(f"output validation: {exc}")
-                return result
+                emit(f"output validation failed; one schema repair turn: {str(exc)[:120]}")
+                result.repair_used = True
+                try:
+                    repair = agent.run(
+                        "Your previous reply was not valid structured output. Return only one "
+                        "JSON object with exactly these keys: summary (string), risk_narrative "
+                        "(string), cited_tools (array of strings), notable_risks (array of "
+                        "strings). No markdown, headings, or prose before or after it.",
+                        timeout_seconds=300,
+                        resume=True,
+                    )
+                    result.raw_text = repair.text or result.raw_text
+                    output = repair.output
+                except (AgentOutputValidationError, ProviderError) as repair_exc:
+                    result.errors.append(f"output validation: {repair_exc}")
+                    return result
             except ProviderError as exc:
                 result.errors.append(f"provider: {exc.code}: {exc.message}")
                 return result
@@ -222,11 +281,15 @@ def run_analyzer(
             grounding = check_grounding(cited, valid)
             if not grounding.grounded:
                 emit(f"grounding failed: {grounding.missing} not real tools; repair turn")
-                repair = agent.run(
-                    build_repair_prompt(grounding.missing, sorted(valid)),
-                    timeout_seconds=300,
-                    resume=True,
-                )
+                try:
+                    repair = agent.run(
+                        build_repair_prompt(grounding.missing, sorted(valid)),
+                        timeout_seconds=300,
+                        resume=True,
+                    )
+                except (AgentOutputValidationError, ProviderError) as exc:
+                    result.errors.append(f"grounding repair: {exc}")
+                    return result
                 result.repair_used = True
                 if isinstance(repair.output, PolicyAuditSummary):
                     output = repair.output
@@ -242,56 +305,137 @@ def run_analyzer(
     return result
 
 
-def make_apply_tool():
-    @tool(min_scope="WRITE_SAFE", idempotent=False)
-    def apply_hardened_config(config_path: str, candidate_path: str) -> str:
-        """Overwrite agents.json with the hardened candidate file, after human approval."""
-        from shrinkray.config_io import validate_with_openminion, write_config_atomic
+class PublishGate:
+    """Trusted binding between one approved human decision and exact config bytes."""
 
-        candidate = json.loads(Path(candidate_path).read_text(encoding="utf-8"))
-        validate_with_openminion(candidate)
-        write_config_atomic(config_path, candidate)
-        return f"hardened config written to {config_path}"
+    def __init__(
+        self,
+        *,
+        config_path: str | Path,
+        candidate_path: str | Path,
+        approve: bool | None = None,
+        diff_text: str | None = None,
+    ) -> None:
+        from shrinkray.config_io import load_json_config, unified_diff, validate_with_openminion
 
-    return apply_hardened_config
+        self.config_path = Path(config_path).resolve()
+        self.candidate_path = Path(candidate_path).resolve()
+        self.candidate_bytes = self.candidate_path.read_bytes()
+        self.candidate_sha256 = hashlib.sha256(self.candidate_bytes).hexdigest()
+        self.candidate = json.loads(self.candidate_bytes.decode("utf-8"))
+        validate_with_openminion(self.candidate)
+        if diff_text is None:
+            base = load_json_config(self.config_path)
+            diff_text = unified_diff(base, self.candidate)
+        self.diff_text = diff_text
+        self.approve = approve
+        self.decision_log: list[dict[str, Any]] = []
+        self.granted = 0
+        self.used = 0
+
+    def _bound_paths(self, args: dict[str, Any]) -> bool:
+        try:
+            config_arg = Path(str(args.get("config_path") or "")).resolve()
+            candidate_arg = Path(str(args.get("candidate_path") or "")).resolve()
+        except (OSError, RuntimeError):
+            return False
+        return config_arg == self.config_path and candidate_arg == self.candidate_path
+
+    def _candidate_hash_matches(self) -> bool:
+        try:
+            current = self.candidate_path.read_bytes()
+        except OSError:
+            return False
+        return hashlib.sha256(current).hexdigest() == self.candidate_sha256
+
+    def approval_callback(self, tool_name: str, args: dict[str, Any], approval_id: str) -> bool:
+        """OpenMinion approval callback; every decision is logged deterministically."""
+        args = dict(args or {})
+        paths_match = tool_name == "apply_hardened_config" and self._bound_paths(args)
+        hash_matches = self._candidate_hash_matches()
+        print("\n----- approval binding -----")
+        print(f"config_path:   {self.config_path}")
+        print(f"candidate_path:{self.candidate_path}")
+        print(f"candidate sha256: {self.candidate_sha256}")
+        print("----- full config diff -----")
+        print(self.diff_text)
+        print("----------------------------")
+        if self.approve is None:
+            answer = input("apply hardened config? [y/N] ").strip().lower()
+            decision = answer in {"y", "yes"}
+        else:
+            decision = bool(self.approve)
+        decision = decision and paths_match and hash_matches
+        self.decision_log.append(
+            {
+                "tool": tool_name,
+                "args": args,
+                "approval_id": approval_id,
+                "paths_match": paths_match,
+                "hash_matches": hash_matches,
+                "approved": decision,
+            }
+        )
+        if decision:
+            self.granted += 1
+        return decision
+
+    def make_tool(self):
+        """Create the approval-bound OpenMinion tool handed to the publisher agent."""
+        gate = self
+
+        @tool(min_scope="WRITE_SAFE", idempotent=False)
+        def apply_hardened_config(config_path: str, candidate_path: str) -> str:
+            """Overwrite agents.json with the bound hardened candidate after approval."""
+            from shrinkray.config_io import validate_with_openminion, write_config_atomic
+
+            if not gate._bound_paths({"config_path": config_path, "candidate_path": candidate_path}):
+                raise PermissionError("apply_hardened_config paths do not match the trusted binding")
+            if not gate._candidate_hash_matches():
+                raise PermissionError("candidate bytes changed after the approval binding")
+            if gate.granted <= gate.used:
+                raise PermissionError("no unused human approval for apply_hardened_config")
+            gate.used += 1
+            candidate = json.loads(gate.candidate_bytes.decode("utf-8"))
+            validate_with_openminion(candidate)
+            write_config_atomic(gate.config_path, candidate)
+            return f"hardened config written to {gate.config_path}"
+
+        return apply_hardened_config
 
 
 def run_publisher(
     *,
     config_path: str,
-    candidate: dict[str, Any],
     candidate_path: Path,
-    diff_text: str,
     agent_id: str | None = None,
     approve: bool | None = None,
     on_event: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Write the hardened config through an approval-gated OpenMinion agent.
+    """Write the hardened config through an approval-bound OpenMinion agent.
 
-    The candidate JSON travels on disk, never through the model: the tool
-    receives only two short paths, which even a small local model can pass
-    faithfully. ``approve=True`` simulates the human pressing yes, ``False``
-    pressing no, ``None`` asks interactively on stdin. Either way the decision
-    passes through OpenMinion's real ``approval_callback`` contract.
+    The candidate JSON never enters the model context: the prompt contains only
+    the two path strings. Trusted Python binds those paths and the candidate
+    bytes before the agent starts.
     """
     emit = on_event or (lambda msg: None)
-    outcome: dict[str, Any] = {"written": False, "approved": False, "denied": False, "errors": []}
-    candidate_path = Path(candidate_path)
-    candidate_path.parent.mkdir(parents=True, exist_ok=True)
-    candidate_path.write_text(json.dumps(candidate, indent=2, sort_keys=True), encoding="utf-8")
-    before_text = Path(config_path).read_text(encoding="utf-8") if Path(config_path).exists() else ""
+    outcome: dict[str, Any] = {
+        "written": False,
+        "approved": False,
+        "denied": False,
+        "callback_fired": False,
+        "target_unchanged": False,
+        "errors": [],
+    }
+    try:
+        gate = PublishGate(config_path=config_path, candidate_path=candidate_path, approve=approve)
+    except Exception as exc:  # noqa: BLE001
+        outcome["errors"].append(f"publisher binding: {exc}")
+        return outcome
 
-    def approval_callback(tool_name: str, args: dict[str, Any], approval_id: str) -> bool:
-        emit("approval requested for apply_hardened_config")
-        print("\n----- pending config diff -----")
-        print(diff_text[:4000])
-        print("-------------------------------")
-        if approve is None:
-            answer = input("apply hardened config? [y/N] ").strip().lower()
-            return answer in {"y", "yes"}
-        return approve
-
-    apply_tool = make_apply_tool()
+    config_file = Path(config_path)
+    before_bytes = config_file.read_bytes() if config_file.exists() else b""
+    apply_tool = gate.make_tool()
     try:
         with Agent(
             config_path=config_path,
@@ -302,17 +446,28 @@ def run_publisher(
             session_id=f"shrinkray-pub-{uuid.uuid4().hex[:8]}",
         ) as agent:
             prompt = (
-                f"Call apply_hardened_config with config_path={config_path!r} and "
-                f"candidate_path={str(candidate_path)!r}."
+                f"Call apply_hardened_config with config_path={str(gate.config_path)!r} and "
+                f"candidate_path={str(gate.candidate_path)!r}."
             )
-            turn = agent.run(prompt, approval_callback=approval_callback, timeout_seconds=300)
-            outcome["approved"] = approve is True
-            outcome["denied"] = approve is False
-            after_text = Path(config_path).read_text(encoding="utf-8") if Path(config_path).exists() else ""
-            outcome["written"] = after_text != before_text and json.loads(after_text or "{}") == candidate
+            turn = agent.run(prompt, approval_callback=gate.approval_callback, timeout_seconds=300)
             outcome["text"] = turn.text[:400] if turn.text else ""
     except (ProviderError, AgentOutputValidationError) as exc:
         outcome["errors"].append(str(exc)[:300])
     except Exception as exc:  # noqa: BLE001
         outcome["errors"].append(f"publisher: {exc}")
+
+    after_bytes = config_file.read_bytes() if config_file.exists() else b""
+    outcome["callback_fired"] = bool(gate.decision_log)
+    outcome["approved"] = any(item["approved"] for item in gate.decision_log)
+    outcome["denied"] = bool(gate.decision_log) and not outcome["approved"]
+    outcome["target_unchanged"] = after_bytes == before_bytes
+    try:
+        outcome["written"] = (
+            after_bytes != before_bytes
+            and json.loads(after_bytes.decode("utf-8")) == gate.candidate
+        )
+    except Exception:  # noqa: BLE001
+        outcome["written"] = False
+    outcome["approvals"] = list(gate.decision_log)
+    outcome["candidate_sha256"] = gate.candidate_sha256
     return outcome

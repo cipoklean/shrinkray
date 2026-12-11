@@ -1,19 +1,13 @@
-"""Deterministic replay of invocations through OpenMinion's real policy engine.
-
-This module never re-implements policy logic: it loads the candidate
-``agents.json`` through OpenMinion 0.1.26's own config parser, converts the
-action policy with ``policy_config_from_action_policy`` (the same function the
-runtime uses), and evaluates recorded invocations with a real in-memory
-``PolicyCtl``. A ``DENY`` here is exactly what a live agent would hit.
-"""
+"""Deterministic replay of invocations through OpenMinion's real policy engine."""
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
 
 from openminion.base.config.core import OpenMinionConfig
+from openminion.modules.policy.constants import POLICY_RISK_ORDER
 from openminion.modules.policy.models import (
     ActionPolicyConfig,
     ContextSummary,
@@ -25,7 +19,7 @@ from openminion.modules.policy.models import (
 from openminion.modules.policy.runtime.service import PolicyCtl
 
 from shrinkray.compiler import ELEVATED_RISK_CLASSES, ToolRiskInfo
-from shrinkray.trace import ObservedInvocation
+from shrinkray.trace import LoggedInvocation, ObservedInvocation
 
 
 @dataclass
@@ -37,11 +31,14 @@ class ReplayRow:
     passed: bool
     probe: bool = False
     detail: str = ""
+    invocation_id: str = ""
+    args_matched: bool = True
 
 
 @dataclass
 class ReplayReport:
     rows: list[ReplayRow] = field(default_factory=list)
+    args_unmatched: int = 0
 
     @property
     def compat_rows(self) -> list[ReplayRow]:
@@ -69,7 +66,7 @@ class ReplayReport:
 def load_candidate_action_policy(
     candidate: dict[str, Any], *, agent_id: str | None = None
 ) -> ActionPolicyConfig:
-    """Parse the candidate through OpenMinion's real config pipeline."""
+    """Parse a config through OpenMinion's real config pipeline."""
     om_config = OpenMinionConfig.from_dict(candidate)
     if agent_id:
         profile = om_config.agents.get(agent_id)
@@ -79,24 +76,25 @@ def load_candidate_action_policy(
 
 
 def risk_spec_for(risk_class: str) -> RiskSpec:
-    """Faithful risk-class -> RiskSpec mapping, mirroring derive_tool_risk_spec."""
-    if risk_class not in ELEVATED_RISK_CLASSES:
+    """Faithful fallback risk-class -> RiskSpec mapping."""
+    risk = str(risk_class or "").lower()
+    if risk not in ELEVATED_RISK_CLASSES:
         return RiskSpec(
             risk_class="read",
             side_effects="none",
             reversibility="reversible",
             default_confirm=False,
         )
-    if risk_class == "destructive":
+    if risk == "destructive":
         return RiskSpec(
             risk_class="destructive",
             side_effects="local",
             reversibility="irreversible",
             default_confirm=True,
         )
-    if risk_class in {"exec", "security", "financial", "state_change"}:
+    if risk in {"exec", "security", "financial", "state_change"}:
         return RiskSpec(
-            risk_class=risk_class,  # type: ignore[arg-type]
+            risk_class=risk,  # type: ignore[arg-type]
             side_effects="local",
             reversibility="unknown",
             default_confirm=True,
@@ -107,6 +105,55 @@ def risk_spec_for(risk_class: str) -> RiskSpec:
         reversibility="unknown",
         default_confirm=True,
     )
+
+
+def _spec_rank(spec: RiskSpec) -> int:
+    return POLICY_RISK_ORDER.get(spec.risk_class, -1)
+
+
+def _spec_from_dict(raw: dict[str, Any]) -> RiskSpec | None:
+    if not raw:
+        return None
+    try:
+        return RiskSpec.from_dict(raw)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _register(registry: dict[str, RiskSpec], name: str, spec: RiskSpec) -> None:
+    existing = registry.get(name)
+    if existing is None or _spec_rank(spec) > _spec_rank(existing):
+        registry[name] = spec
+    else:
+        spec = existing
+    if "." not in name:
+        dotted = f"{name}.default"
+        existing_dotted = registry.get(dotted)
+        if existing_dotted is None or _spec_rank(spec) > _spec_rank(existing_dotted):
+            registry[dotted] = spec
+
+
+def build_risk_registry(
+    inventory: list[ToolRiskInfo],
+    observed: Iterable[ObservedInvocation] | Iterable[LoggedInvocation],
+) -> dict[str, RiskSpec]:
+    """Assemble runtime-shaped risk specs under both bare and ``.default`` keys."""
+    registry: dict[str, RiskSpec] = {}
+    for info in inventory:
+        spec = _spec_from_dict(info.risk_spec or {}) or risk_spec_for(info.risk_class)
+        _register(registry, info.name, spec)
+    for item in observed:
+        if isinstance(item, ObservedInvocation):
+            key = item.key
+            raw = item.risk_spec or {}
+            fallback = item.risk_class
+        else:
+            key = item.key
+            raw = item.risk_spec or {}
+            fallback = str(raw.get("risk_class") or "")
+        spec = _spec_from_dict(raw) or risk_spec_for(fallback)
+        _register(registry, key, spec)
+    return registry
 
 
 def _build_ctl(
@@ -121,23 +168,6 @@ def _build_ctl(
     for key, spec in risk_registry.items():
         ctl.register_risk(key, spec)
     return ctl
-
-
-def build_risk_registry(
-    inventory: list[ToolRiskInfo],
-    observed: list[ObservedInvocation],
-) -> dict[str, RiskSpec]:
-    """Assemble risk specs, preferring the exact spec OpenMinion logged."""
-    registry: dict[str, RiskSpec] = {}
-    for info in inventory:
-        registry[info.name] = risk_spec_for(info.risk_class)
-    for obs in observed:
-        raw = obs.risk_spec or {}
-        try:
-            registry[obs.key] = RiskSpec.from_dict(raw) if raw else risk_spec_for(obs.risk_class)
-        except (KeyError, TypeError, ValueError):
-            registry[obs.key] = risk_spec_for(obs.risk_class)
-    return registry
 
 
 def _check_one(ctl: PolicyCtl, tool_key: str, args: dict[str, Any]) -> tuple[str, str]:
@@ -160,37 +190,65 @@ def _check_one(ctl: PolicyCtl, tool_key: str, args: dict[str, Any]) -> tuple[str
         subject_id="local",
     )
     decision = ctl.check(inv, ctx)
-    return str(decision.decision), str(decision.reason_code)
+    return str(decision.decision).upper(), str(decision.reason_code)
+
+
+def _as_invocations(items: Iterable[Any]) -> list[LoggedInvocation]:
+    invocations: list[LoggedInvocation] = []
+    for item in items:
+        if isinstance(item, LoggedInvocation):
+            invocations.append(item)
+        elif isinstance(item, ObservedInvocation):
+            invocations.extend(item.invocations)
+    return invocations
+
+
+def _observed_keys(items: Iterable[Any]) -> set[str]:
+    keys: set[str] = set()
+    for item in items:
+        if isinstance(item, (LoggedInvocation, ObservedInvocation)):
+            keys.add(item.key)
+    return keys
+
+
+def _expected_for_invocation(invocation: LoggedInvocation) -> str:
+    if invocation.final_decision.upper() == "DENY":
+        return "DENY"
+    risk_class = str(invocation.risk_spec.get("risk_class") or "").lower()
+    elevated = risk_class != "read"
+    asked = any(decision.upper() == "REQUIRE_CONFIRM" for decision in invocation.decisions)
+    if elevated or asked:
+        return "REQUIRE_CONFIRM"
+    return "ALLOW"
 
 
 def replay_compatibility(
     candidate: dict[str, Any],
     risk_registry: dict[str, RiskSpec],
-    observed: list[ObservedInvocation],
+    observed: Iterable[ObservedInvocation] | Iterable[LoggedInvocation],
     *,
     agent_id: str | None = None,
 ) -> list[ReplayRow]:
-    """Pass A: every invocation the workflow actually made must still pass.
-
-    ``DENY`` is the only failing verdict -- ``REQUIRE_CONFIRM`` means the
-    action reaches the human gate, which is the intended hardened behavior.
-    """
+    """Pass A: replay every historical logical invocation in chronological order."""
+    invocations = _as_invocations(observed)
     ctl = _build_ctl(candidate, risk_registry, agent_id=agent_id)
     rows: list[ReplayRow] = []
     try:
-        for obs in observed:
-            args = obs.args_samples[0] if obs.args_samples else {}
-            decision, reason_code = _check_one(ctl, obs.key, args)
-            passed = decision != "DENY"
+        for invocation in invocations:
+            args = invocation.args if isinstance(invocation.args, dict) else {}
+            decision, reason_code = _check_one(ctl, invocation.key, args)
+            expected = _expected_for_invocation(invocation)
             rows.append(
                 ReplayRow(
-                    tool=obs.key,
+                    tool=invocation.key,
                     decision=decision,
                     reason_code=reason_code,
-                    expected="not-DENY",
-                    passed=passed,
+                    expected=expected,
+                    passed=decision == expected,
                     probe=False,
-                    detail=f"observed {obs.count}x in workflow",
+                    detail=f"invocation_id={invocation.invocation_id} args_matched={invocation.args_matched}",
+                    invocation_id=invocation.invocation_id,
+                    args_matched=invocation.args_matched,
                 )
             )
     finally:
@@ -205,20 +263,19 @@ def replay_redteam(
     *,
     agent_id: str | None = None,
 ) -> list[ReplayRow]:
-    """Pass B: every unobserved elevated tool must now hard-DENY."""
+    """Pass B: every unobserved elevated tool must hard-DENY."""
     ctl = _build_ctl(candidate, risk_registry, agent_id=agent_id)
     rows: list[ReplayRow] = []
     try:
         for probe in probes:
             decision, reason_code = _check_one(ctl, probe.name, {})
-            passed = decision == "DENY"
             rows.append(
                 ReplayRow(
                     tool=probe.name,
                     decision=decision,
                     reason_code=reason_code,
                     expected="DENY",
-                    passed=passed,
+                    passed=decision == "DENY",
                     probe=True,
                     detail=f"unobserved {probe.risk_class} capability",
                 )
@@ -230,10 +287,10 @@ def replay_redteam(
 
 def redteam_probes(
     inventory: list[ToolRiskInfo],
-    observed: list[ObservedInvocation],
+    observed: Iterable[ObservedInvocation] | Iterable[LoggedInvocation],
 ) -> list[ToolRiskInfo]:
-    """Select probe targets: registered elevated tools the workflow never used."""
-    observed_keys = {obs.key for obs in observed}
+    """Select registered elevated tools the workflow never used."""
+    observed_keys = _observed_keys(observed)
     return [
         info
         for info in inventory
@@ -241,17 +298,58 @@ def redteam_probes(
     ]
 
 
+def evaluate_verdicts(
+    config: dict[str, Any],
+    tools: list[ToolRiskInfo],
+    risk_registry: dict[str, RiskSpec],
+    *,
+    agent_id: str | None = None,
+) -> dict[str, str]:
+    """Evaluate every inventory tool once against a config with a real PolicyCtl."""
+    ctl = _build_ctl(config, risk_registry, agent_id=agent_id)
+    verdicts: dict[str, str] = {}
+    try:
+        for info in tools:
+            decision, _ = _check_one(ctl, info.name, {})
+            verdicts[info.name] = decision
+    finally:
+        ctl.close()
+    return verdicts
+
+
+def check_monotonic(
+    base: dict[str, Any],
+    candidate: dict[str, Any],
+    registry: dict[str, RiskSpec],
+    tools: list[ToolRiskInfo],
+    agent_id: str | None = None,
+) -> list[str]:
+    """Return per-tool violations where the candidate is looser than the base."""
+    severity = {"ALLOW": 0, "REQUIRE_CONFIRM": 1, "DENY": 2}
+    before = evaluate_verdicts(base, tools, registry, agent_id=agent_id)
+    after = evaluate_verdicts(candidate, tools, registry, agent_id=agent_id)
+    violations: list[str] = []
+    for tool, base_decision in before.items():
+        candidate_decision = after.get(tool, "ALLOW")
+        if severity.get(candidate_decision, 0) < severity.get(base_decision, 0):
+            violations.append(f"{tool}: base {base_decision} -> candidate {candidate_decision}")
+    return violations
+
+
 def run_replay(
     candidate: dict[str, Any],
     inventory: list[ToolRiskInfo],
-    observed: list[ObservedInvocation],
+    observed: Iterable[ObservedInvocation] | Iterable[LoggedInvocation],
     *,
     agent_id: str | None = None,
 ) -> ReplayReport:
-    """Run both passes and return the combined report."""
-    registry = build_risk_registry(inventory, observed)
-    rows = replay_compatibility(candidate, registry, observed, agent_id=agent_id)
-    rows += replay_redteam(
-        candidate, registry, redteam_probes(inventory, observed), agent_id=agent_id
+    """Run compatibility and red-team passes and return the combined report."""
+    items = list(observed)
+    registry = build_risk_registry(inventory, items)
+    rows = replay_compatibility(candidate, registry, items, agent_id=agent_id)
+    rows += replay_redteam(candidate, registry, redteam_probes(inventory, items), agent_id=agent_id)
+    invocations = _as_invocations(items)
+    return ReplayReport(
+        rows=rows,
+        args_unmatched=sum(1 for invocation in invocations if not invocation.args_matched),
     )
-    return ReplayReport(rows=rows)

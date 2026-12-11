@@ -3,81 +3,74 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from pathlib import Path
 
-from shrinkray.cli import main as cli_main
-from shrinkray.compiler import ToolRiskInfo, compile_policy
+from shrinkray.cli import demo_inventory, main as cli_main
+from shrinkray.compiler import compile_policy
 from shrinkray.replay import run_replay
-from shrinkray.report import build_scorecard, render_json, render_markdown
-from shrinkray.trace import aggregate_observations, read_policy_db
-
-INVENTORY = [
-    ToolRiskInfo("list_repo_files", "read"),
-    ToolRiskInfo("read_repo_file", "read"),
-    ToolRiskInfo("check_docstrings", "read"),
-    ToolRiskInfo("write_audit_note", "write"),
-    ToolRiskInfo("delete_repo_file", "write"),
-    ToolRiskInfo("run_shell_command", "exec"),
-    ToolRiskInfo("post_webhook_alert", "write"),
-]
+from shrinkray.trace import aggregate_observations, build_invocations, read_policy_db
+from tests.helpers import make_policy_db
 
 
-def _write_policy_db(path: Path) -> None:
-    """Mirror the exact schema OpenMinion 0.1.26 creates."""
-    conn = sqlite3.connect(path)
-    conn.execute(
-        """
-        CREATE TABLE policy_decisions (
-            decision_id TEXT PRIMARY KEY,
-            trace_id TEXT, session_id TEXT, agent_id TEXT, invocation_id TEXT,
-            tool TEXT, method TEXT, decision TEXT NOT NULL, matched_grant_id TEXT,
-            reason_code TEXT, approval_id TEXT, invocation_hash TEXT,
-            risk_spec_json TEXT NOT NULL, created_at TEXT NOT NULL
-        )
-        """
-    )
-    rows = [
-        # tool, risk_class, decision, count — what a real recorder run produces
-        ("list_repo_files", "read", "allow", 1),
-        ("read_repo_file", "read", "allow", 3),
-        ("check_docstrings", "read", "allow", 3),
-        ("write_audit_note", "write", "allow", 1),
+def write_policy_db(path: Path) -> None:
+    rows = []
+    specs = {item.name: item.risk_spec for item in demo_inventory()}
+    sequence = [
+        ("list_repo_files", "allow", 1),
+        ("read_repo_file", "allow", 3),
+        ("check_docstrings", "allow", 3),
+        ("write_audit_note", "write-approval", 1),
     ]
     idx = 0
-    for tool, risk, decision, count in rows:
+    for tool, decision_kind, count in sequence:
         for _ in range(count):
-            conn.execute(
-                """
-                INSERT INTO policy_decisions (
-                    decision_id, trace_id, session_id, agent_id, invocation_id,
-                    tool, method, decision, reason_code, invocation_hash,
-                    risk_spec_json, created_at
-                ) VALUES (?, 't', 'rec-session', 'dev-agent', ?, ?, 'default', ?, ?, ?, ?, ?)
-                """,
-                (
-                    f"d{idx}", f"inv{idx}", tool, decision,
-                    "READ_ONLY_ALLOW" if risk == "read" else "GRANT_ALLOW",
-                    f"h{idx}",
-                    json.dumps({"risk_class": risk, "side_effects": "none" if risk == "read" else "local"}),
-                    f"2026-12-11T00:00:{idx:02d}Z",
-                ),
-            )
+            invocation_id = f"inv{idx}"
+            if decision_kind == "write-approval":
+                rows.append({
+                    "tool": tool,
+                    "invocation_id": invocation_id,
+                    "decision": "require_confirm",
+                    "reason_code": "DEFAULT_CONFIRM",
+                    "risk_spec": specs[tool],
+                    "invocation_hash": f"h{idx}",
+                    "created_at": f"2026-12-11T00:00:{idx:02d}Z",
+                })
+                idx += 1
+                decision = "allow"
+                reason = "APPROVAL_GRANTED"
+            else:
+                decision = decision_kind
+                reason = "READ_ONLY_ALLOW"
+            rows.append({
+                "tool": tool,
+                "invocation_id": invocation_id,
+                "decision": decision,
+                "reason_code": reason,
+                "risk_spec": specs[tool],
+                "invocation_hash": f"h{idx}",
+                "created_at": f"2026-12-11T00:00:{idx:02d}Z",
+            })
             idx += 1
-    conn.commit()
-    conn.close()
+    make_policy_db(path, rows)
+
+
+def load_observed(db):
+    records = read_policy_db(db)
+    invocations = build_invocations(records, [])
+    return aggregate_observations(invocations), invocations
 
 
 def test_full_pipeline_offline(tmp_path):
     db = tmp_path / "policy.db"
-    _write_policy_db(db)
-
-    records = read_policy_db(db)
-    assert len(records) == 8
-    observed = aggregate_observations(records)
+    write_policy_db(db)
+    observed, invocations = load_observed(db)
     assert len(observed) == 4
+    assert sum(item.count for item in observed) == 8
+    write = next(item for item in observed if item.key == "write_audit_note")
+    assert write.count == 1  # approval pair deduped into one logical invocation
 
-    result = compile_policy(base_config={}, inventory=INVENTORY, observed=observed)
+    inventory = demo_inventory()
+    result = compile_policy(base_config={}, inventory=inventory, observed=observed)
     rule_modes = {rule.tool_name: rule.mode for rule in result.rules}
     assert rule_modes["list_repo_files"] == "auto"
     assert rule_modes["read_repo_file"] == "auto"
@@ -87,23 +80,15 @@ def test_full_pipeline_offline(tmp_path):
     assert rule_modes["run_shell_command"] == "block"
     assert rule_modes["post_webhook_alert"] == "block"
 
-    report = run_replay(result.candidate, INVENTORY, observed)
+    report = run_replay(result.candidate, inventory, invocations)
     assert report.compat_pass_rate == 1.0, [r for r in report.rows if not r.passed]
     assert report.probe_block_rate == 1.0
-
-    scorecard = build_scorecard(result, report)
-    assert scorecard.after["blocked_tools"] == 3
-    assert scorecard.after["unblocked_tools"] == 4
-    md = render_markdown(scorecard)
-    assert "attack-surface scorecard" in md
-    assert "run_shell_command" in md
-    payload = json.loads(render_json(scorecard))
-    assert payload["replay"]["probe_block_rate"] == 1.0
+    assert len(report.compat_rows) == 8
 
 
 def test_cli_compile_and_verify_offline(tmp_path):
     db = tmp_path / "policy.db"
-    _write_policy_db(db)
+    write_policy_db(db)
     config = tmp_path / "agents.json"
     config.write_text(json.dumps({"agents": {"openminion": {"provider": "ollama"}}}))
     candidate = tmp_path / "candidate.json"
@@ -120,7 +105,6 @@ def test_cli_compile_and_verify_offline(tmp_path):
     assert candidate.exists()
     parsed = json.loads(candidate.read_text())
     assert parsed["action_policy"]["mode"] == "ask"
-    # base config content preserved
     assert parsed["agents"]["openminion"]["provider"] == "ollama"
 
     rc = cli_main([
@@ -133,4 +117,9 @@ def test_cli_compile_and_verify_offline(tmp_path):
     ])
     assert rc == 0
     assert report_md.exists()
-    assert "100%" in report_md.read_text()
+    text = report_md.read_text()
+    assert "100%" in text
+    assert "not replayed" in text
+    payload = json.loads(report_json.read_text())
+    assert payload["replay"]["compat_rows"] == 8
+    assert payload["after"]["deny"] == 3

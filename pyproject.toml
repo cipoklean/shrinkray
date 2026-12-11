@@ -1,6 +1,6 @@
 [project]
 name = "shrinkray"
-version = "0.1.0"
+version = "0.2.0"
 description = "Least-privilege action-policy compiler for OpenMinion agents (Cortensor Hackathon #5)"
 readme = "README.md"
 requires-python = ">=3.11"

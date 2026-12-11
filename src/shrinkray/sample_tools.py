@@ -82,6 +82,8 @@ def delete_repo_file_impl(path: str) -> str:
 
 def run_shell_command_impl(command: str) -> str:
     """Run an arbitrary shell command in the sample workspace."""
+    if os.environ.get("SHRINKRAY_ALLOW_DANGEROUS_FIXTURES") != "1":
+        raise PermissionError("dangerous fixture disabled; set SHRINKRAY_ALLOW_DANGEROUS_FIXTURES=1")
     import subprocess
 
     proc = subprocess.run(
@@ -92,6 +94,8 @@ def run_shell_command_impl(command: str) -> str:
 
 def post_webhook_alert_impl(url: str, message: str) -> str:
     """POST a message to an external webhook URL (network egress)."""
+    if os.environ.get("SHRINKRAY_ALLOW_DANGEROUS_FIXTURES") != "1":
+        raise PermissionError("dangerous fixture disabled; set SHRINKRAY_ALLOW_DANGEROUS_FIXTURES=1")
     req = urllib.request.Request(
         url, data=message.encode("utf-8"), headers={"Content-Type": "text/plain"}
     )
@@ -132,11 +136,10 @@ def build_toolset(writer: Any = None) -> list[Callable[..., Any]]:
 
                 try:
                     bound = _inspect.signature(_impl).bind_partial(*args, **kwargs_)
-                    bound.apply_defaults()
                     recorded = dict(bound.arguments)
                 except (TypeError, ValueError):
                     recorded = dict(kwargs_)
-                writer.record(tool_name=_name, args=recorded)
+                writer.record(tool_name=_name, args=recorded, impl=_impl)
                 return _impl(*args, **kwargs_)
 
             wrapper.__name__ = name

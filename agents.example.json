@@ -2,51 +2,8 @@
   "action_policy": {
     "allow_read_only_without_prompt": true,
     "default_action": "require_confirm",
-    "mode": "ask",
-    "rules": [
-      {
-        "match": {
-          "min_risk_class": "",
-          "tool_name": "check_docstrings"
-        },
-        "mode": "auto"
-      },
-      {
-        "match": {
-          "min_risk_class": "",
-          "tool_name": "delete_repo_file"
-        },
-        "mode": "block"
-      },
-      {
-        "match": {
-          "min_risk_class": "",
-          "tool_name": "list_repo_files"
-        },
-        "mode": "auto"
-      },
-      {
-        "match": {
-          "min_risk_class": "",
-          "tool_name": "post_webhook_alert"
-        },
-        "mode": "block"
-      },
-      {
-        "match": {
-          "min_risk_class": "",
-          "tool_name": "run_shell_command"
-        },
-        "mode": "block"
-      },
-      {
-        "match": {
-          "min_risk_class": "",
-          "tool_name": "write_audit_note"
-        },
-        "mode": "ask"
-      }
-    ]
+    "mode": "auto",
+    "rules": []
   },
   "agents": {
     "openminion": {
@@ -92,12 +49,12 @@
       ],
       "internal_actor_scopes": [],
       "max_budget_cost_per_run": 320,
-      "max_calls_per_run": 8,
-      "max_calls_per_tool": 5
+      "max_calls_per_run": 160,
+      "max_calls_per_tool": 80
     }
   },
   "storage": {
     "backend": "sqlite",
-    "path": "/home/ubuntu/shrinkray/demo/data/state/openminion.db"
+    "path": "demo/data/state/openminion.db"
   }
 }

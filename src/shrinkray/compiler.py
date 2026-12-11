@@ -1,13 +1,4 @@
-"""Deterministic least-privilege action-policy compiler.
-
-Given the tool inventory of an agent, the observed invocation trace of one
-real workflow run, and the current ``agents.json``, synthesize the tightest
-``action_policy`` + ``security.tool_policy`` patch that still lets the
-workflow pass -- using only rule shapes OpenMinion 0.1.26's own config parser
-accepts (exact tool names, no globs, modes block/ask/auto).
-
-Everything in this module is pure Python: no model calls, no randomness.
-"""
+"""Deterministic, monotonic least-privilege action-policy compiler."""
 
 from __future__ import annotations
 
@@ -15,29 +6,31 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+from openminion.modules.policy.constants import POLICY_RISK_ORDER
+
 from shrinkray.trace import ObservedInvocation
 
-#: Risk classes that carry write/exec/destructive potential. Everything not in
-#: this set is treated as read-only for policy-synthesis purposes.
 ELEVATED_RISK_CLASSES = frozenset(
     {"write", "state_change", "exec", "security", "financial", "destructive"}
 )
 
-_INVALID_TOOL_TOKENS = ("*", "?", "[")
+_INVALID_TOOL_TOKENS = ("*", "?", "[", "]")
+_MODE_SEVERITY = {"auto": 0, "ask": 1, "block": 2}
 
 
 @dataclass
 class ToolRiskInfo:
     """One tool known to the agent, with the risk class OpenMinion assigns it."""
 
-    name: str  #: canonical key: ``tool`` or ``tool.method``
-    risk_class: str = "write"  #: conservative default when unknown
+    name: str
+    risk_class: str = "write"
+    risk_spec: dict[str, Any] | None = None
 
 
 @dataclass
 class RuleSpec:
     tool_name: str
-    mode: str  #: "auto" | "ask" | "block"
+    mode: str
     rationale: str
     min_risk_class: str = ""
 
@@ -56,8 +49,47 @@ def valid_exact_tool_name(name: str) -> bool:
     return bool(name.strip()) and not any(tok in name for tok in _INVALID_TOOL_TOKENS)
 
 
-def _canonical_rule_shape(tool_name: str, mode: str) -> dict[str, Any]:
-    return {"match": {"tool_name": tool_name, "min_risk_class": ""}, "mode": mode}
+def _canonical_rule_shape(tool_name: str, mode: str, min_risk_class: str = "") -> dict[str, Any]:
+    return {"match": {"tool_name": tool_name, "min_risk_class": min_risk_class}, "mode": mode}
+
+
+def _risk_rank(risk_class: str) -> int:
+    return POLICY_RISK_ORDER.get(str(risk_class or "").lower(), -1)
+
+
+def _known_risk(risk_class: str) -> str:
+    risk = str(risk_class or "").strip().lower()
+    return risk if risk in POLICY_RISK_ORDER else ""
+
+
+def _inventory_risk(info: ToolRiskInfo) -> str:
+    if isinstance(info.risk_spec, dict):
+        spec_risk = _known_risk(str(info.risk_spec.get("risk_class") or ""))
+        if spec_risk:
+            return spec_risk
+    return _known_risk(info.risk_class)
+
+
+def _risk_for_key(
+    key: str,
+    inventory_by_key: dict[str, ToolRiskInfo],
+    observed_by_key: dict[str, ObservedInvocation],
+    warnings: list[str],
+) -> str:
+    info = inventory_by_key.get(key)
+    obs = observed_by_key.get(key)
+    inventory_risk = _inventory_risk(info) if info else ""
+    observed_risk = _known_risk(obs.risk_class if obs else "")
+    if inventory_risk and observed_risk and inventory_risk != observed_risk:
+        warnings.append(
+            f"risk mismatch for {key}: inventory={inventory_risk}, observed={observed_risk}; using higher severity"
+        )
+    known = [risk for risk in (inventory_risk, observed_risk) if risk]
+    if known:
+        return max(known, key=lambda risk: POLICY_RISK_ORDER[risk])
+    if (info is not None and not inventory_risk) or (obs is not None and not observed_risk):
+        warnings.append(f"risk class for {key} is empty or unknown; treating it as elevated")
+    return "write"
 
 
 def synthesize_rules(
@@ -66,40 +98,31 @@ def synthesize_rules(
     *,
     strict_reads: bool = False,
 ) -> tuple[list[RuleSpec], list[str]]:
-    """Map every known tool to the least-privilege rule the trace justifies.
-
-    - observed + read-only          -> ``auto``  (documents the read surface)
-    - observed + elevated risk      -> ``ask``   (workflow needs it, human gates it)
-    - unobserved + elevated risk    -> ``block`` (pure attack surface)
-    - unobserved + read-only        -> no rule   (``allow_read_only_without_prompt``
-      already covers it) unless ``strict_reads``
-    - majority-DENIED in trace      -> ``block`` (base policy already refused it;
-      re-permitting would expand, not shrink, the blast radius)
-    """
+    """Map every valid known tool to the least-privilege rule the trace justifies."""
     warnings: list[str] = []
-    observed_by_key = {obs.key: obs for obs in observed}
-    all_keys: dict[str, str] = {}  # key -> risk_class
+    observed_by_key: dict[str, ObservedInvocation] = {}
+    for obs in observed:
+        if valid_exact_tool_name(obs.key):
+            observed_by_key[obs.key] = obs
+        else:
+            warnings.append(f"observed tool {obs.key!r} is not a valid exact rule target; skipped")
 
+    inventory_by_key: dict[str, ToolRiskInfo] = {}
     for info in inventory:
         if valid_exact_tool_name(info.name):
-            all_keys.setdefault(info.name, info.risk_class or "write")
+            inventory_by_key.setdefault(info.name, info)
         else:
             warnings.append(f"inventory tool {info.name!r} is not a valid exact rule target; skipped")
-    for obs in observed:
-        all_keys.setdefault(obs.key, obs.risk_class or "write")
 
+    all_keys = sorted(set(inventory_by_key) | set(observed_by_key))
     rules: list[RuleSpec] = []
-    for key in sorted(all_keys):
+    for key in all_keys:
         obs = observed_by_key.get(key)
-        risk_class = (obs.risk_class if obs else all_keys[key]) or "write"
+        risk_class = _risk_for_key(key, inventory_by_key, observed_by_key, warnings)
         elevated = risk_class in ELEVATED_RISK_CLASSES
 
         if obs is not None and obs.decisions:
-            # policy.db stores decisions lowercased (``decision.lower()`` in
-            # PolicyCtl._log_decision); compare case-insensitively.
-            deny_count = sum(
-                1 for decision in obs.decisions if decision.upper() == "DENY"
-            )
+            deny_count = sum(1 for decision in obs.decisions if decision.upper() == "DENY")
             if deny_count * 2 > len(obs.decisions):
                 rules.append(
                     RuleSpec(
@@ -208,6 +231,132 @@ def deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def base_action_policy_dict(base_config: dict[str, Any], agent_id: str | None = None) -> dict[str, Any]:
+    root = base_config.get("action_policy") if isinstance(base_config.get("action_policy"), dict) else {}
+    if agent_id:
+        agents = base_config.get("agents") if isinstance(base_config.get("agents"), dict) else {}
+        profile = agents.get(agent_id) if isinstance(agents.get(agent_id), dict) else {}
+        scoped = profile.get("action_policy") if isinstance(profile.get("action_policy"), dict) else None
+        if scoped is not None:
+            return copy.deepcopy(scoped)
+    return copy.deepcopy(root)
+
+
+def _raw_rule_parts(raw: Any) -> tuple[str, str, str] | None:
+    if not isinstance(raw, dict) or not isinstance(raw.get("match"), dict):
+        return None
+    match = raw["match"]
+    tool_name = str(match.get("tool_name") or "").strip()
+    min_risk = str(match.get("min_risk_class") or "").strip().lower()
+    mode = str(raw.get("mode") or "").strip().lower()
+    if not tool_name or mode not in _MODE_SEVERITY or not valid_exact_tool_name(tool_name):
+        return None
+    return tool_name, min_risk, mode
+
+
+def _merge_base_rules(
+    synthesized: list[RuleSpec],
+    base_action_policy: dict[str, Any],
+    warnings: list[str],
+) -> list[RuleSpec]:
+    synth_by_tool = {rule.tool_name: rule for rule in synthesized if not rule.min_risk_class}
+    exact_base: dict[str, RuleSpec] = {}
+    risk_scoped: list[RuleSpec] = []
+    for raw in base_action_policy.get("rules") or []:
+        parts = _raw_rule_parts(raw)
+        if parts is None:
+            warnings.append("ignored malformed base action-policy rule")
+            continue
+        tool_name, min_risk, mode = parts
+        if min_risk:
+            risk_scoped.append(
+                RuleSpec(tool_name=tool_name, mode=mode, min_risk_class=min_risk, rationale="preserved base risk-scoped rule")
+            )
+            continue
+        existing = exact_base.get(tool_name)
+        base_rule = RuleSpec(tool_name=tool_name, mode=mode, rationale="preserved base exact-tool rule")
+        if existing is None or _MODE_SEVERITY[mode] > _MODE_SEVERITY[existing.mode]:
+            exact_base[tool_name] = base_rule
+
+    merged: list[RuleSpec] = []
+    for tool_name in sorted(set(synth_by_tool) | set(exact_base)):
+        synth = synth_by_tool.get(tool_name)
+        base = exact_base.get(tool_name)
+        if synth is None:
+            merged.append(base)  # type: ignore[arg-type]
+            continue
+        if base is None:
+            merged.append(synth)
+            continue
+        if _MODE_SEVERITY[base.mode] > _MODE_SEVERITY[synth.mode]:
+            merged.append(
+                RuleSpec(
+                    tool_name=tool_name,
+                    mode=base.mode,
+                    rationale=f"preserved stricter base {base.mode} restriction; observed workflow would otherwise loosen it",
+                )
+            )
+        else:
+            merged.append(synth)
+    merged.extend(risk_scoped)
+    return merged
+
+
+def _build_action_policy(
+    base_action_policy: dict[str, Any], rules: list[RuleSpec], *, strict_reads: bool
+) -> dict[str, Any]:
+    policy = copy.deepcopy(base_action_policy)
+    base_allow = bool(policy.get("allow_read_only_without_prompt", True))
+    policy["mode"] = "ask"
+    policy["default_action"] = "require_confirm"
+    policy["allow_read_only_without_prompt"] = base_allow and not strict_reads
+    policy["rules"] = [
+        _canonical_rule_shape(rule.tool_name, rule.mode, rule.min_risk_class) for rule in rules
+    ]
+    return policy
+
+
+def _build_candidate(
+    base_config: dict[str, Any],
+    action_policy: dict[str, Any],
+    tool_policy: dict[str, Any],
+    agent_id: str | None,
+) -> dict[str, Any]:
+    patch: dict[str, Any] = {"security": {"tool_policy": tool_policy}}
+    if agent_id:
+        patch["agents"] = {agent_id: {"action_policy": action_policy}}
+    else:
+        patch["action_policy"] = action_policy
+    return deep_merge(base_config, patch)
+
+
+def _upgrade_rule(rules: list[RuleSpec], tool_name: str) -> bool:
+    for rule in rules:
+        if rule.tool_name == tool_name and not rule.min_risk_class:
+            if rule.mode == "auto":
+                rule.mode = "ask"
+                rule.rationale = "upgraded to ask by monotonicity enforcement"
+                return True
+            if rule.mode == "ask":
+                rule.mode = "block"
+                rule.rationale = "upgraded to block by monotonicity enforcement"
+                return True
+            return False
+    insertion = len(rules)
+    for index, rule in enumerate(rules):
+        if rule.min_risk_class:
+            insertion = index
+            break
+    rules.insert(
+        insertion,
+        RuleSpec(tool_name=tool_name, mode="ask", rationale="added by monotonicity enforcement"),
+    )
+    exact = sorted((rule for rule in rules if not rule.min_risk_class), key=lambda rule: rule.tool_name)
+    scoped = [rule for rule in rules if rule.min_risk_class]
+    rules[:] = exact + scoped
+    return True
+
+
 def compile_policy(
     *,
     base_config: dict[str, Any],
@@ -217,65 +366,66 @@ def compile_policy(
     strict_reads: bool = False,
     margin: float = 0.5,
 ) -> CompileResult:
-    """Produce the hardened candidate ``agents.json`` plus human rationale.
-
-    ``agent_id`` scopes the action policy to ``agents.<id>.action_policy``;
-    otherwise it is written at the config root.
-    """
-    rules, warnings = synthesize_rules(inventory, observed, strict_reads=strict_reads)
-
-    action_policy_patch: dict[str, Any] = {
-        "mode": "ask",
-        "default_action": "require_confirm",
-        "allow_read_only_without_prompt": not strict_reads,
-        "rules": [_canonical_rule_shape(rule.tool_name, rule.mode) for rule in rules],
-    }
+    """Produce a hardened candidate that never loosens the base policy."""
+    synthesized, warnings = synthesize_rules(inventory, observed, strict_reads=strict_reads)
+    base_policy = base_action_policy_dict(base_config, agent_id)
+    rules = _merge_base_rules(synthesized, base_policy, warnings)
 
     base_tool_policy = (
         base_config.get("security", {}).get("tool_policy", {})
         if isinstance(base_config.get("security"), dict)
         else {}
     )
-    tool_policy, budget_rationale = tighten_tool_policy(
-        base_tool_policy, observed, margin=margin
-    )
+    tool_policy, budget_rationale = tighten_tool_policy(base_tool_policy, observed, margin=margin)
 
-    patch: dict[str, Any] = {"security": {"tool_policy": tool_policy}}
-    if agent_id:
-        patch["agents"] = {agent_id: {"action_policy": action_policy_patch}}
-    else:
-        patch["action_policy"] = action_policy_patch
+    # Local import: replay imports compiler types, so importing at module scope would cycle.
+    from shrinkray.replay import build_risk_registry, check_monotonic
 
-    candidate = deep_merge(base_config, patch)
+    registry = build_risk_registry(inventory, observed)
+    valid_inventory = [info for info in inventory if valid_exact_tool_name(info.name)]
+    candidate: dict[str, Any] = {}
+    monotonic_violations: list[str] = []
+    for _ in range(max(4, len(valid_inventory) * 2 + 2)):
+        action_policy = _build_action_policy(base_policy, rules, strict_reads=strict_reads)
+        candidate = _build_candidate(base_config, action_policy, tool_policy, agent_id)
+        monotonic_violations = check_monotonic(
+            base_config, candidate, registry, valid_inventory, agent_id
+        )
+        if not monotonic_violations:
+            break
+        changed = False
+        for violation in monotonic_violations:
+            tool_name = violation.split(":", 1)[0]
+            if _upgrade_rule(rules, tool_name):
+                changed = True
+                warnings.append(f"monotonicity upgrade for {tool_name}: candidate was looser than base")
+        if not changed:
+            break
+    if monotonic_violations:
+        raise ValueError(
+            "candidate is not monotonic versus base: " + "; ".join(monotonic_violations)
+        )
 
-    elevated_observed = sum(
-        1 for rule in rules if rule.mode == "ask"
-    )
-    blocked = sum(1 for rule in rules if rule.mode == "block")
-    auto = sum(1 for rule in rules if rule.mode == "auto")
+    auto = sum(1 for rule in rules if rule.mode == "auto" and not rule.min_risk_class)
+    ask = sum(1 for rule in rules if rule.mode == "ask" and not rule.min_risk_class)
+    blocked = sum(1 for rule in rules if rule.mode == "block" and not rule.min_risk_class)
     total_tools = len({info.name for info in inventory} | {obs.key for obs in observed})
 
     rationale = [
-        f"policy mode -> ask with default_action=require_confirm",
+        "policy mode -> ask with default_action=require_confirm",
         f"{auto} read-only tool(s) auto-approved (observed in workflow)",
-        f"{elevated_observed} elevated tool(s) kept behind human approval",
+        f"{ask} elevated tool(s) kept behind human approval",
         f"{blocked} unobserved/denied tool(s) blocked outright",
         *budget_rationale,
     ]
-
     stats = {
         "total_tools": total_tools,
         "rules": len(rules),
         "auto": auto,
-        "ask": elevated_observed,
+        "ask": ask,
         "block": blocked,
         "observed_invocations": sum(obs.count for obs in observed),
         "observed_tools": len({obs.key for obs in observed}),
-        "unblocked_tools": auto + elevated_observed + (
-            len([i for i in inventory if i.risk_class == "read"])
-            if not strict_reads
-            else 0
-        ),
     }
     return CompileResult(
         candidate=candidate,
