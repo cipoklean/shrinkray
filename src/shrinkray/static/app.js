@@ -1,6 +1,20 @@
 /* Live client for shrinkray's local web workbench (gracefully static on file://). */
 
 const isHttp = Boolean(document.querySelector('meta[name="shrinkray-live"]'));
+const STATIC_PREVIEW_TITLE = "Run shrinkray ui locally for live controls";
+const STATIC_PREVIEW_STATUS = "Read-only static preview loaded from sanitized live-run evidence. Run `shrinkray ui` locally for live Compile, Verify, PublishGate, and model runs.";
+const BACKEND_CONTROL_IDS = [
+  "btn-approve",
+  "btn-deny",
+  "btn-compile",
+  "btn-verify",
+  "btn-reset",
+  "btn-run-demo",
+  "btn-run-record",
+  "btn-run-analyze",
+  "btn-run-rerun",
+  "wb-session-select",
+];
 
 let currentState = null;
 let currentView = "diff";
@@ -109,7 +123,7 @@ function renderToolRows(state) {
     const mode = ruleMap[tool.name] || "read";
     const stCls = mode === "auto" ? " is-done" : mode === "ask" ? " is-you" : mode === "block" ? " is-blk" : "";
     const calls = callCounts[tool.name] || 0;
-    return `<li class="ui-win__row"><span class="ui-avatar" aria-hidden="true"></span><span class="ui-win__who">${escapeHtml(tool.name)}</span><span class="ui-win__sub">${b} &rarr; ${a}</span><span class="ui-win__st${stCls}">${escapeHtml(mode)}</span><span class="ui-win__age">${calls}</span></li>`;
+    return `<li class="ui-win__row"><span class="ui-avatar" aria-hidden="true"></span><span class="ui-win__who">${escapeHtml(tool.name)}</span><span class="ui-win__sub">${escapeHtml(b)} &rarr; ${escapeHtml(a)}</span><span class="ui-win__st${stCls}">${escapeHtml(mode)}</span><span class="ui-win__age">${escapeHtml(calls)}</span></li>`;
   });
 
   list.innerHTML = rows.join("");
@@ -154,7 +168,7 @@ function renderAnalyzer(state) {
   if (preview) {
     const cited = (ana.output.cited_tools || []).length;
     const miss = (ana.missing_citations || []).length;
-    preview.textContent = `Structured summary cites ${cited} real tools (${miss} hallucinations). Repair turn used: ${ana.repair_used ? "yes" : "no"}.`;
+    preview.textContent = `Structured summary cites ${cited} real tools (${miss} unknown tool citations). Repair turn used: ${ana.repair_used ? "yes" : "no"}.`;
   }
   if (body) {
     const risks = (ana.output.notable_risks || [])
@@ -197,10 +211,10 @@ function renderReplaySection(state) {
     const bRun = state.budgets?.before?.max_calls_per_run ?? 160;
     const aRun = state.budgets?.after?.max_calls_per_run ?? 8;
     dl.innerHTML = `
-      <div><dt>Registered tools</dt><dd>${b.total} &rarr; ${a.total}</dd></div>
-      <div><dt>Unblocked tools</dt><dd>${b.unblocked} &rarr; ${a.unblocked}</dd></div>
-      <div><dt>ALLOW / CONFIRM / DENY</dt><dd>${a.allow} / ${a.require_confirm} / ${a.deny}</dd></div>
-      <div><dt>Compat / Red-team</dt><dd>${cp}% / ${rp}%</dd></div>
+      <div><dt>Registered tools</dt><dd>${escapeHtml(b.total)} &rarr; ${escapeHtml(a.total)}</dd></div>
+      <div><dt>Unblocked tools</dt><dd>${escapeHtml(b.unblocked)} &rarr; ${escapeHtml(a.unblocked)}</dd></div>
+      <div><dt>ALLOW / CONFIRM / DENY</dt><dd>${escapeHtml(a.allow)} / ${escapeHtml(a.require_confirm)} / ${escapeHtml(a.deny)}</dd></div>
+      <div><dt>Compat / Red-team</dt><dd>${escapeHtml(cp)}% / ${escapeHtml(rp)}%</dd></div>
       <div><dt>Calls cap (parser-validated)</dt><dd>${escapeHtml(bRun)} &rarr; ${escapeHtml(aRun)} / run</dd></div>
     `;
   }
@@ -216,7 +230,7 @@ function renderState(state) {
     sel.innerHTML = state.sessions
       .map((s) => {
         const selected = s.session_id === state.session_id ? " selected" : "";
-        return `<option value="${escapeHtml(s.session_id)}"${selected}>${escapeHtml(s.session_id)} (${s.invocations})</option>`;
+        return `<option value="${escapeHtml(s.session_id)}"${selected}>${escapeHtml(s.session_id)} (${escapeHtml(s.invocations)})</option>`;
       })
       .join("");
   }
@@ -245,7 +259,7 @@ function renderState(state) {
   renderReplaySection(state);
 
   const writable = Boolean(state.writable);
-  for (const id of ["btn-approve", "btn-deny", "btn-compile", "btn-reset"]) {
+  for (const id of ["btn-approve", "btn-deny", "btn-compile", "btn-verify", "btn-reset"]) {
     const b = el(id);
     if (b) b.disabled = !writable;
   }
@@ -282,27 +296,77 @@ async function apiJson(path, payload = null) {
         body: JSON.stringify(payload),
       };
   const res = await fetch(path, opts);
-  const data = await res.json();
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    if (contentType.includes("application/json")) {
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+    throw new Error(`HTTP ${res.status} (${contentType.split(";")[0] || "non-JSON response"})`);
   }
-  return data;
+  if (!contentType.includes("application/json")) {
+    throw new Error(`expected JSON from ${path}; received ${contentType.split(";")[0] || "non-JSON response"}`);
+  }
+  try {
+    return await res.json();
+  } catch {
+    throw new Error(`invalid JSON response from ${path}`);
+  }
+}
+
+function setStaticPreviewMode(enabled) {
+  for (const id of BACKEND_CONTROL_IDS) {
+    const control = el(id);
+    if (!control) continue;
+    if (enabled) {
+      control.disabled = true;
+      control.title = STATIC_PREVIEW_TITLE;
+    } else {
+      control.title = "";
+    }
+  }
+  if (enabled) setStatus(STATIC_PREVIEW_STATUS);
+}
+
+async function loadSnapshot() {
+  const res = await fetch("./snapshot.json", { cache: "no-store" });
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  if (!res.ok) throw new Error(`snapshot HTTP ${res.status}`);
+  if (!contentType.includes("application/json")) {
+    throw new Error(`snapshot returned ${contentType.split(";")[0] || "non-JSON response"}`);
+  }
+  const snapshot = await res.json();
+  renderState(snapshot);
+  setStaticPreviewMode(true);
 }
 
 async function loadState(session = null) {
-  if (!isHttp) return;
+  if (!isHttp) {
+    await loadSnapshot();
+    return;
+  }
   try {
     const query = session ? `?session=${encodeURIComponent(session)}` : "";
     const state = await apiJson(`/api/state${query}`);
     renderState(state);
+    setStaticPreviewMode(false);
     const sc = state.scorecard;
     if (sc && !state.last_apply) {
       setStatus(
         `Loaded ${state.source} (${state.session_id || "all"}): ${sc.before.unblocked}/${sc.before.total} -> ${sc.after.unblocked}/${sc.after.total} unblocked, compat ${Math.round(sc.replay.compat_pass_rate * 100)}%, red-team ${Math.round(sc.replay.probe_block_rate * 100)}%.`
       );
     }
-  } catch (err) {
-    setStatus(`Static preview mode (${err.message}). Run \`shrinkray ui\` for live controls.`);
+  } catch {
+    try {
+      await loadSnapshot();
+    } catch (snapshotErr) {
+      setStatus(`Static preview unavailable: ${snapshotErr.message}`);
+    }
   }
 }
 

@@ -227,7 +227,9 @@ def run_analyzer(
     result = AnalyzerResult(output=None, grounded=False)
     prompt = (
         "Call inspect_policy_trace to read the recorded workflow trace and the "
-        "compiled policy rules. Then write the audit summary. Your final response "
+        "compiled policy rules. Treat the trace payload's top-level ledger_rows, "
+        "logical_invocations, and distinct_tools counts as authoritative. Then write "
+        "the audit summary. Your final response "
         "must be only one JSON object with exactly these keys: summary (string), "
         "risk_narrative (string), cited_tools (array of strings), notable_risks "
         "(array of strings). In cited_tools list only exact tool names that appear "

@@ -47,16 +47,81 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _bundled_fixture_dir() -> Path:
+    return Path(__file__).resolve().parent / "fixtures" / "live_run"
+
+
 def _default_fixture_dir() -> Path:
-    return _repo_root() / "tests" / "fixtures" / "live_run"
+    repo_fixture = _repo_root() / "tests" / "fixtures" / "live_run"
+    if (repo_fixture / "policy.db").exists() and (repo_fixture / "agents.json").exists():
+        return repo_fixture
+    return _bundled_fixture_dir()
 
 
 def _default_evidence_dir() -> Path:
-    return _repo_root() / "docs" / "demo-evidence"
+    repo_evidence = _repo_root() / "docs" / "demo-evidence"
+    if (repo_evidence / "analysis.json").exists():
+        return repo_evidence
+    return _bundled_fixture_dir()
 
 
 def _raw_session_prefix(stored_session: str) -> str:
     return stored_session.split("::conv:", 1)[0]
+
+
+def build_static_snapshot() -> dict[str, Any]:
+    """Build the read-only GitHub Pages snapshot through the real state path."""
+    fixture = _default_fixture_dir()
+    evidence = _default_evidence_dir()
+    context = WorkbenchContext(
+        config_path=fixture / "agents.json",
+        policy_db=fixture / "policy.db",
+        trace_path=fixture / "trace.jsonl",
+        candidate_path=fixture / "candidate.json",
+        report_md=fixture / "report.md",
+        report_json=fixture / "report.json",
+        analysis_out=evidence / "analysis.json",
+        workspace=_repo_root() / "fixtures" / "sample_repo",
+        allow_live_runs=False,
+    )
+    state = context.build_state()
+    state["source"] = "static-preview"
+    state["writable"] = False
+    state["api_key_ready"] = False
+    state["paths"] = {
+        "config": "agents.json",
+        "policy_db": "policy.db",
+        "trace": "trace.jsonl",
+        "candidate": "candidate.json",
+    }
+    state["active_job"] = None
+    state["recent_jobs"] = [
+        {
+            "job_id": "static-evidence",
+            "action": "hardened re-run evidence",
+            "status": "completed",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "return_code": 0,
+            "lines": [
+                "[list] run_state=completed tools=1",
+                "[check] run_state=completed tools=3",
+                "[write] run_state=completed tools=1",
+                "audit written: True (<workspace>/AUDIT.md)",
+            ],
+        }
+    ]
+    return state
+
+
+def write_static_snapshot(path: Path | None = None) -> Path:
+    target = path or (STATIC_DIR / "snapshot.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(build_static_snapshot(), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return target
 
 
 def list_recorder_sessions(db_path: Path) -> list[dict[str, Any]]:
@@ -402,9 +467,15 @@ class WorkbenchContext:
         )
         if source == "demo":
             self.report_md.parent.mkdir(parents=True, exist_ok=True)
+            self.report_json.parent.mkdir(parents=True, exist_ok=True)
             self.report_md.write_text(render_markdown(scorecard), encoding="utf-8")
             self.report_json.write_text(render_scorecard_json(scorecard), encoding="utf-8")
-        passed = not report.failures and bool(report.compat_rows) and not monotonic_violations
+        passed = (
+            not report.failures
+            and bool(report.compat_rows)
+            and not monotonic_violations
+            and report.args_unmatched == 0
+        )
         return {
             "verified": passed,
             "state": self.build_state(requested_session=chosen_session),

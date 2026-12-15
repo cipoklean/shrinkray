@@ -98,6 +98,6 @@
   },
   "storage": {
     "backend": "sqlite",
-    "path": "/home/ubuntu/shrinkray/demo/data/state/openminion.db"
+    "path": "demo/data/state/openminion.db"
   }
 }

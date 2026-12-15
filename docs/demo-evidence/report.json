@@ -35,6 +35,7 @@
   },
   "replay": {
     "args_unmatched": 0,
+    "compat_complete": true,
     "compat_pass_rate": 1.0,
     "compat_rows": 5,
     "failures": [],

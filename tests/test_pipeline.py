@@ -114,6 +114,7 @@ def test_cli_compile_and_verify_offline(tmp_path):
         "--candidate", str(candidate),
         "--report-md", str(report_md),
         "--report-json", str(report_json),
+        "--allow-unmatched-args",
     ])
     assert rc == 0
     assert report_md.exists()
@@ -123,3 +124,61 @@ def test_cli_compile_and_verify_offline(tmp_path):
     payload = json.loads(report_json.read_text())
     assert payload["replay"]["compat_rows"] == 8
     assert payload["after"]["deny"] == 3
+
+
+def test_verify_requires_correlated_args_unless_explicitly_allowed(tmp_path, capsys):
+    db = tmp_path / "policy.db"
+    write_policy_db(db)
+    config = tmp_path / "agents.json"
+    config.write_text(json.dumps({}))
+    candidate = tmp_path / "candidate.json"
+    assert cli_main([
+        "compile",
+        "--policy-db", str(db),
+        "--config", str(config),
+        "--out", str(candidate),
+        "--allow-unmatched-args",
+    ]) == 0
+
+    common = [
+        "verify",
+        "--policy-db", str(db),
+        "--config", str(config),
+        "--candidate", str(candidate),
+        "--report-md", str(tmp_path / "report.md"),
+        "--report-json", str(tmp_path / "report.json"),
+    ]
+    assert cli_main(common) == 1
+    stderr = capsys.readouterr().err
+    assert "incomplete replay evidence" in stderr
+    assert "--allow-unmatched-args" in stderr
+    assert cli_main([*common, "--allow-unmatched-args"]) == 0
+
+
+def test_verify_creates_report_parent_directories(tmp_path):
+    db = tmp_path / "policy.db"
+    write_policy_db(db)
+    config = tmp_path / "agents.json"
+    config.write_text(json.dumps({}))
+    candidate = tmp_path / "candidate.json"
+    assert cli_main([
+        "compile",
+        "--policy-db", str(db),
+        "--config", str(config),
+        "--out", str(candidate),
+        "--allow-unmatched-args",
+    ]) == 0
+
+    report_md = tmp_path / "missing" / "reports" / "scorecard.md"
+    report_json = tmp_path / "other" / "nested" / "scorecard.json"
+    assert cli_main([
+        "verify",
+        "--policy-db", str(db),
+        "--config", str(config),
+        "--candidate", str(candidate),
+        "--report-md", str(report_md),
+        "--report-json", str(report_json),
+        "--allow-unmatched-args",
+    ]) == 0
+    assert report_md.exists()
+    assert report_json.exists()

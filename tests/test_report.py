@@ -92,6 +92,7 @@ def test_verify_scores_supplied_candidate_and_tampered_candidate_fails(tmp_path)
         "--config", str(config),
         "--report-md", str(tmp_path / "report.md"),
         "--report-json", str(tmp_path / "report.json"),
+        "--allow-unmatched-args",
     ]
     assert cli_main(["verify", "--candidate", str(good), *common]) == 0
 

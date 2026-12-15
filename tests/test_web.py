@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from shrinkray.web import WorkbenchContext, create_server
+from shrinkray.web import WorkbenchContext, create_server, _bundled_fixture_dir, _default_fixture_dir
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "live_run"
 
@@ -170,3 +170,39 @@ def test_static_shell_and_assets_served(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_static_snapshot_matches_workbench_fixture_state():
+    snapshot_path = Path(__file__).resolve().parents[1] / "src" / "shrinkray" / "static" / "snapshot.json"
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert snapshot["source"] == "static-preview"
+    assert snapshot["writable"] is False
+    assert snapshot["api_key_ready"] is False
+    assert snapshot["invocations"]
+    assert snapshot["analysis"]["output"]
+    assert snapshot["scorecard"]["after"]["unblocked"] == 4
+    assert snapshot["diff"]["text"]
+
+    context = WorkbenchContext(
+        config_path=FIXTURE_DIR / "agents.json",
+        policy_db=FIXTURE_DIR / "policy.db",
+        trace_path=FIXTURE_DIR / "trace.jsonl",
+        candidate_path=FIXTURE_DIR / "candidate.json",
+        report_md=FIXTURE_DIR / "report.md",
+        report_json=FIXTURE_DIR / "report.json",
+        analysis_out=Path(__file__).resolve().parents[1] / "docs" / "demo-evidence" / "analysis.json",
+        workspace=Path(__file__).resolve().parents[1],
+        allow_live_runs=False,
+    )
+    expected = context.build_state()
+    for key in ("invocations", "analysis", "scorecard", "diff"):
+        assert snapshot[key] == expected[key]
+
+
+def test_fixture_dir_falls_back_to_wheel_copy(monkeypatch, tmp_path):
+    import shrinkray.web as web
+
+    monkeypatch.setattr(web, "_repo_root", lambda: tmp_path)
+    assert _default_fixture_dir() == _bundled_fixture_dir()
+    assert (_default_fixture_dir() / "policy.db").exists()
+    assert (_default_fixture_dir() / "analysis.json").exists()

@@ -75,6 +75,7 @@ def build_scorecard(
             "compat_rows": len(replay_report.compat_rows),
             "probe_rows": len(replay_report.probe_rows),
             "args_unmatched": replay_report.args_unmatched,
+            "compat_complete": replay_report.args_unmatched == 0,
             "failures": [
                 {
                     "tool": row.tool,
@@ -125,7 +126,12 @@ def render_markdown(scorecard: Scorecard) -> str:
         "## Deterministic replay through OpenMinion's real PolicyCtl",
         "",
         f"- compatibility pass: **{scorecard.replay['compat_pass_rate'] * 100:.0f}%** "
-        f"of observed workflow invocations match their historical verdict",
+        f"of observed workflow invocations match their historical verdict"
+        + (
+            f" (incomplete: {scorecard.replay['args_unmatched']} unmatched args)"
+            if scorecard.replay["args_unmatched"]
+            else ""
+        ),
         f"- red-team pass: **{scorecard.replay['probe_block_rate'] * 100:.0f}%** "
         f"of unobserved elevated probes hard-DENIED",
         f"- invocations without correlated args: **{scorecard.replay['args_unmatched']}**",
@@ -161,8 +167,13 @@ def render_console(scorecard: Scorecard) -> str:
         f"confirm {scorecard.before['require_confirm']}->{scorecard.after['require_confirm']}, "
         f"deny {scorecard.before['deny']}->{scorecard.after['deny']}",
         f"replay: compat {scorecard.replay['compat_pass_rate'] * 100:.0f}%"
-        f" | red-team blocks {scorecard.replay['probe_block_rate'] * 100:.0f}%"
-        f" | unmatched args {scorecard.replay['args_unmatched']}",
+        + (
+            f" (incomplete: {scorecard.replay['args_unmatched']} unmatched args)"
+            if scorecard.replay["args_unmatched"]
+            else ""
+        )
+        + f" | red-team blocks {scorecard.replay['probe_block_rate'] * 100:.0f}%"
+        + f" | unmatched args {scorecard.replay['args_unmatched']}",
         "budget caps are parser-validated and runtime-enforced by OpenMinion, not replayed",
     ]
     failing = [row for row in scorecard.replay["rows"] if not row["passed"]]

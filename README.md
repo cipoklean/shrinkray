@@ -2,12 +2,12 @@
 
 Least-privilege action-policy compiler for OpenMinion agents.
 
-> OpenMinion agents often register every available tool. shrinkray records one real workflow run, compiles the narrowest `action_policy` that still allows that workflow, proves the result in OpenMinion's own `PolicyCtl`, and writes the config only through an approval-bound gate.
+> OpenMinion agents often register every available tool. shrinkray records one real workflow run, compiles a tighter least-privilege `action_policy` that still allows that workflow, proves the result in OpenMinion's own `PolicyCtl`, and writes the config only through an approval-bound gate.
 
 - **Track / goal:** Cortensor Hackathon #5, least-privilege agent policy compilation
 - **Capabilities:** trace correlation, monotonic policy synthesis, `PolicyCtl` replay, grounded analysis, approval-gated apply, local workbench UI
 - **Live UI preview:** [cipoklean.eu.cc/shrinkray](https://cipoklean.eu.cc/shrinkray/) (permanent read-only preview; run `shrinkray ui` locally for live Approve/Deny and model runs)
-- **Evidence:** [Building blocks tested](BUILDING_BLOCKS_TESTED.md) · [What we learned](WHAT_WE_LEARNED.md) · [Status](STATUS.md) · [Release](RELEASE.md) · [Demo report](docs/demo-evidence/report.md)
+- **Evidence:** [Building blocks tested](BUILDING_BLOCKS_TESTED.md) · [What we learned](WHAT_WE_LEARNED.md) · [Status](STATUS.md) · [Release](RELEASE.md) · [Demo report](docs/demo-evidence/report.md) · [Hardened re-run](docs/demo-evidence/hardened-rerun.md)
 
 ![shrinkray live policy console showing 7 registered tools narrowed to 4 unblocked and the SHA-256 bound unified diff](docs/screenshots/console.png)
 
@@ -24,6 +24,8 @@ Least-privilege action-policy compiler for OpenMinion agents.
 | Calls per tool | 80 | 5 |
 | Compatibility replay | — | 100% (5/5) |
 | Red-team probes | — | 100% (3/3 DENY) |
+
+`--strict-reads` tightens the measured result further to `7/7 -> 3/7` unblocked with 100% replay compatibility by also blocking the unobserved read-only `read_repo_file` tool.
 
 ## Why This Matters
 
@@ -87,11 +89,11 @@ shrinkray ui -> local read/verify/apply workbench on 127.0.0.1
 ```bash
 python3.11 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest                  # 63 tests, fully offline
+.venv/bin/pytest                  # 67 tests, fully offline
 .venv/bin/shrinkray ui --host 127.0.0.1 --port 8765
 ```
 
-Open `http://127.0.0.1:8765`. Without a generated `demo/` directory, the workbench automatically loads the checked-in `tests/fixtures/live_run/` snapshot in read-only mode, including the config diff, replay rows, analyzer output, and scorecard.
+Open `http://127.0.0.1:8765`. Without a generated `demo/` directory, the workbench automatically loads the sanitized `tests/fixtures/live_run/` snapshot (bundled inside installed wheels as `shrinkray/fixtures/live_run/`) in read-only mode, including the config diff, replay rows, analyzer output, and scorecard.
 
 ![Real PolicyCtl scorecard and replay rows for shrinkray's recorded OpenMinion run](docs/screenshots/replay.png)
 
@@ -139,19 +141,19 @@ Scope boundary: `max_calls_per_run` and `max_calls_per_tool` are parser-validate
 
 ## Engineering Highlights & SDK Feedback (Verified)
 
-- **63 offline tests pass**, including compile/verify paths and a sanitized real-live-run fixture.
+- **67 offline tests pass**, including compile/verify paths and a sanitized real-live-run fixture.
 - The live run produced **5 logical invocations** from 6 `policy.db` rows after approval-pair deduplication; all **5/5** invocation arguments matched by hash.
 - Real `PolicyCtl` verdicts measured **7/7 tools unblocked before -> 4/7 after**, with `ALLOW 3 -> 3`, `REQUIRE_CONFIRM 4 -> 1`, and `DENY 0 -> 3`.
 - Hardened re-run enforcement logged `CONFIG_RULE_AUTO` for reads and `CONFIG_RULE_ASK -> EXPLICIT_ALLOW` for the approved write.
 - Replay uses the real in-memory `PolicyCtl`; no mocked OpenMinion policy engine is used.
 - The local web workbench passed the browser design gate with `GATE: PASS` and uses the same `PublishGate` code path for UI approve/deny actions.
 
-OpenMinion 0.1.26 findings worth feeding back upstream:
+Confirmed OpenMinion bugs are now tracked upstream; `WHAT_WE_LEARNED.md` separates those from documentation and DX feedback. Highest-signal items:
 
+- `PolicyCtl.register_risk("tool_name", spec)` silently ignores bare tool names ([openminion#1181](https://github.com/openminion/openminion/issues/1181)).
 - `policy_decisions.session_id` is rewritten to `<sid>::conv:<sid>:<hex>`, so exact session filters miss recorder rows.
-- `PolicyCtl._resolve_risk` only reads `tool.method` / wildcard registry keys; registering bare tool names falls back to name heuristics.
 - Invocation hashes use arguments exactly as passed, so default-valued arguments can produce different hashes; shrinkray records both variants.
-- The echo provider's `forced_tools` path is a no-op for this workflow shape; see [WHAT_WE_LEARNED.md](WHAT_WE_LEARNED.md).
+- The echo provider's non-tool-calling limitation is documented in the programmatic quickstart, but `forced_tools` still silently no-ops for this workflow shape; see [WHAT_WE_LEARNED.md](WHAT_WE_LEARNED.md).
 
 ## Repository Structure
 
@@ -168,15 +170,16 @@ shrinkray/
 │   ├── grounding.py      # analyzer citation grounding and repair prompt
 │   ├── config_io.py      # validation, diffs, backups, atomic writes
 │   ├── web.py            # local workbench HTTP/API server
-│   ├── static/           # browser workbench assets and share image
+│   ├── static/           # browser workbench assets, static snapshot, share image
+│   ├── fixtures/live_run/# bundled sanitized offline workbench fixture
 │   └── sample_tools.py   # 7-tool over-provisioned workspace fixture
 ├── fixtures/sample_repo/ # small repository used by the demo workflow
 ├── tests/
 │   ├── fixtures/live_run/# sanitized policy.db/trace/config evidence
-│   └── *.py              # 63 offline tests
+│   └── *.py              # 67 offline tests
 ├── docs/
 │   ├── screenshots/      # console and replay workbench captures
-│   └── demo-evidence/    # report.md, report.json, analysis.json
+│   └── demo-evidence/    # report.md/json, analysis.json, hardened-rerun.md
 ├── scripts/setup_demo_config.py
 ├── BUILDING_BLOCKS_TESTED.md
 ├── WHAT_WE_LEARNED.md

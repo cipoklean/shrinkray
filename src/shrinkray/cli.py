@@ -58,7 +58,7 @@ def _load_observed(args):
     invocations = build_invocations(
         records, trace_rows, session_id=getattr(args, "session", None)
     )
-    return aggregate_observations(invocations), invocations
+    return aggregate_observations(invocations), invocations, records
 
 
 def cmd_record(args) -> int:
@@ -92,7 +92,7 @@ def cmd_record(args) -> int:
 
 def cmd_compile(args) -> int:
     inventory = _load_inventory(args)
-    observed, _invocations = _load_observed(args)
+    observed, _invocations, _records = _load_observed(args)
     if not observed:
         print("no policy decisions found in policy.db — run `shrinkray record` first", file=sys.stderr)
         return 1
@@ -125,7 +125,7 @@ def cmd_compile(args) -> int:
 
 def cmd_verify(args) -> int:
     inventory = _load_inventory(args)
-    observed, invocations = _load_observed(args)
+    observed, invocations, _records = _load_observed(args)
     candidate = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
     try:
         validate_with_openminion(candidate)
@@ -163,12 +163,28 @@ def cmd_verify(args) -> int:
     )
     print(render_console(scorecard))
     if args.report_md:
-        Path(args.report_md).write_text(render_markdown(scorecard), encoding="utf-8")
+        report_md = Path(args.report_md)
+        report_md.parent.mkdir(parents=True, exist_ok=True)
+        report_md.write_text(render_markdown(scorecard), encoding="utf-8")
         print(f"scorecard: {args.report_md}")
     if args.report_json:
-        Path(args.report_json).write_text(render_json(scorecard), encoding="utf-8")
+        report_json = Path(args.report_json)
+        report_json.parent.mkdir(parents=True, exist_ok=True)
+        report_json.write_text(render_json(scorecard), encoding="utf-8")
 
-    failed = bool(report.failures) or not report.compat_rows or bool(monotonic_violations)
+    unmatched = report.args_unmatched > 0 and not args.allow_unmatched_args
+    failed = (
+        bool(report.failures)
+        or not report.compat_rows
+        or bool(monotonic_violations)
+        or unmatched
+    )
+    if unmatched:
+        print(
+            f"incomplete replay evidence: {report.args_unmatched} invocation(s) lacked correlated arguments; "
+            "pass --trace or --allow-unmatched-args",
+            file=sys.stderr,
+        )
     if not report.compat_rows:
         print("empty compatibility evidence", file=sys.stderr)
     return 1 if failed else 0
@@ -178,7 +194,7 @@ def cmd_analyze(args) -> int:
     from shrinkray.agents import run_analyzer
 
     inventory = _load_inventory(args)
-    observed, invocations = _load_observed(args)
+    observed, invocations, records = _load_observed(args)
     candidate = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
     rules = candidate.get("action_policy", {}).get("rules", [])
     if args.agent_id:
@@ -188,21 +204,26 @@ def cmd_analyze(args) -> int:
             .get("action_policy", {})
             .get("rules", rules)
         )
-    trace_payload = [
-        {
-            "tool": item.tool,
-            "method": item.method,
-            "key": item.key,
-            "invocation_id": item.invocation_id,
-            "decisions": item.decisions,
-            "final_decision": item.final_decision,
-            "reason_codes": item.reason_codes,
-            "risk_spec": item.risk_spec,
-            "args": item.args,
-            "args_matched": item.args_matched,
-        }
-        for item in invocations
-    ]
+    trace_payload = {
+        "ledger_rows": len(records),
+        "logical_invocations": len(invocations),
+        "distinct_tools": len({item.key for item in invocations}),
+        "invocations": [
+            {
+                "tool": item.tool,
+                "method": item.method,
+                "key": item.key,
+                "invocation_id": item.invocation_id,
+                "decisions": item.decisions,
+                "final_decision": item.final_decision,
+                "reason_codes": item.reason_codes,
+                "risk_spec": item.risk_spec,
+                "args": item.args,
+                "args_matched": item.args_matched,
+            }
+            for item in invocations
+        ],
+    }
     valid_names = sorted({info.name for info in inventory} | {obs.key for obs in observed})
     result = run_analyzer(
         config_path=args.config,
@@ -327,6 +348,11 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--session", default=None, help="filter policy.db rows by session_id")
     common.add_argument("--workspace", default=None, help="sample workspace root")
     common.add_argument("--strict-reads", action="store_true", help="block unobserved read tools too")
+    common.add_argument(
+        "--allow-unmatched-args",
+        action="store_true",
+        help="allow verify to pass when invocation arguments are not correlated",
+    )
     common.add_argument("--out", default="demo/candidate.json", help="candidate output path")
     common.add_argument("--candidate", default="demo/candidate.json", help="candidate input path")
     common.add_argument("--report-md", default="demo/report.md")
